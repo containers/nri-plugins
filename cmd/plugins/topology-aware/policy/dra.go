@@ -157,10 +157,11 @@ type draMemGroup struct {
 	memType libmem.Type
 }
 
-// draCPUGroups returns the NUMA nodes, the sockets and the machine.
+// draCPUGroups returns the NUMA nodes with CPUs, the sockets and the machine.
+// A node without CPUs has no CPU device. It can also be in no socket.
 func draCPUGroups(sys system.System) []draCPUGroup {
 	var groups []draCPUGroup
-	for _, id := range sys.NodeIDs() {
+	for _, id := range sys.FilterNodes(sys.NodeIDs(), system.NodeHasLocalCPUs).SortedMembers() {
 		groups = append(groups, draCPUGroup{
 			draGroup: draGroup{
 				name:  fmt.Sprintf(draNUMADeviceFormat, id),
@@ -226,9 +227,10 @@ func draMemGroups(sys system.System) []draMemGroup {
 	for _, id := range normal.Slice() {
 		node := sys.Node(id)
 		ids := map[resourceapi.QualifiedName]int64{deviceattribute.StandardDeviceAttributeNUMANode: int64(id)}
-		// A node without CPUs is in no socket.
-		if !node.CPUSet().IsEmpty() {
-			ids[draAttrSocketID] = int64(node.PackageID())
+		if socket, ok := draNodeSocket(sys, id); ok {
+			ids[draAttrSocketID] = int64(socket)
+		} else {
+			log.Infof("NUMA node %d is in no socket", id)
 		}
 		groups = append(groups, draMemGroup{
 			draGroup: draGroup{name: fmt.Sprintf(draMemNUMADeviceFormat, id), level: draLevelNUMANode, ids: ids},
@@ -238,7 +240,7 @@ func draMemGroups(sys system.System) []draMemGroup {
 	}
 	for _, id := range sys.PackageIDs() {
 		for _, t := range types {
-			if nodes := ofType(sys.Package(id).NodeIDs(), t); nodes.And(normal) != 0 {
+			if nodes := ofType(draSocketNodes(sys, id), t); nodes.And(normal) != 0 {
 				groups = append(groups, draMemGroup{
 					draGroup: draGroup{
 						name:  fmt.Sprintf(draMemSocketDeviceFormat, id) + suffix(t),
@@ -261,6 +263,36 @@ func draMemGroups(sys system.System) []draMemGroup {
 		}
 	}
 	return groups
+}
+
+// draSocketNodes returns the nodes in the socket. They include the nodes
+// without CPUs that draNodeSocket puts in the socket.
+func draSocketNodes(sys system.System, socket idset.ID) []idset.ID {
+	return slices.DeleteFunc(sys.NodeIDs(), func(id idset.ID) bool {
+		s, ok := draNodeSocket(sys, id)
+		return !ok || s != socket
+	})
+}
+
+// draNodeSocket returns the socket of the node, or false if the node is in no
+// socket. A node without CPUs is in the socket of its closest DRAM node with
+// CPUs. If these closest nodes are in several sockets, the node is in none.
+func draNodeSocket(sys system.System, id idset.ID) (idset.ID, bool) {
+	if node := sys.Node(id); !node.CPUSet().IsEmpty() {
+		return node.PackageID(), true
+	}
+	closest, _ := sys.ClosestNodes(id, system.NodeOfDRAMType, system.NodeHasLocalCPUs)
+	if len(closest) == 0 {
+		return 0, false
+	}
+	sockets := idset.NewIDSet()
+	for _, cid := range closest[0].Members() {
+		sockets.Add(sys.Node(cid).PackageID())
+	}
+	if sockets.Size() != 1 {
+		return 0, false
+	}
+	return sockets.Members()[0], true
 }
 
 // draDevices returns a device for each CPU group with CPUs for claims. It
@@ -352,7 +384,7 @@ func (p *policy) draMemDevice(group draMemGroup) (resourceapi.Device, bool) {
 	}
 
 	attrs := p.draAttributes(group.draGroup, func(pkg system.CPUPackage) bool {
-		return slices.ContainsFunc(pkg.NodeIDs(), func(id idset.ID) bool { return group.nodes.Contains(id) })
+		return slices.ContainsFunc(draSocketNodes(p.sys, pkg.ID()), func(id idset.ID) bool { return group.nodes.Contains(id) })
 	})
 	attrs[draAttrMemoryType] = resourceapi.DeviceAttribute{StringValue: ptr.To(group.memType.String())}
 
