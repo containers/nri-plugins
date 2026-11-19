@@ -429,13 +429,20 @@ func (p *policy) allocatePool(container cache.Container, poolHint string) (Grant
 		request.SetCPUType(cpuNormal)
 	}
 
-	if claimed := request.ClaimedCPUs(); !claimed.IsEmpty() && request.CPUType() == cpuNormal {
+	if claimed, mems := request.ClaimedCPUs(), request.ClaimedMems(); (!claimed.IsEmpty() || mems != 0) &&
+		request.CPUType() == cpuNormal {
 		// A container holding DRA claims goes to the pool of their CPUs,
 		// so that its memory and its own CPUs come from there. A container
-		// with reserved CPUs stays in the root pool below: the claim's pool
-		// usually has no reserved CPUs, and the container would get normal
-		// CPUs instead.
-		pool = p.poolForCPUs(claimed)
+		// with only memory claims goes to the pool of the claimed nodes.
+		// It goes to a wider pool if its own CPUs do not fit there.
+		// A container with reserved CPUs stays in the root pool below: the
+		// claim's pool usually has no reserved CPUs, and the container
+		// would get normal CPUs instead.
+		if claimed.IsEmpty() {
+			pool = poolWithCPUs(p.poolForMems(mems), request)
+		} else {
+			pool = p.poolForCPUs(claimed)
+		}
 		o, err := p.getMemOffer(pool, request)
 		if err != nil {
 			return nil, policyError("failed to get offer for request %s: %v", request, err)
@@ -512,6 +519,34 @@ func (p *policy) allocatePool(container cache.Container, poolHint string) (Grant
 	return grant, nil
 }
 
+// poolWithCPUs returns the pool or the closest pool above it with enough CPUs
+// for the request. A request for isolated CPUs goes to the closest pool with
+// enough isolated CPUs. If no pool has enough, it goes to the closest pool
+// with enough CPUs of any kind. If no pool has enough CPUs, it goes to the
+// root.
+func poolWithCPUs(pool Node, request Request) Node {
+	var fit Node
+	for {
+		score := pool.GetScore(request)
+		if score.SharedCapacity() >= 0 {
+			if score.IsolatedCapacity() >= 0 {
+				return pool
+			}
+			if fit == nil {
+				fit = pool
+			}
+		}
+		if pool.IsRootNode() {
+			break
+		}
+		pool = pool.Parent()
+	}
+	if fit == nil {
+		return pool
+	}
+	return fit
+}
+
 // setPreferredCpusetCpus pins container's CPUs according to what has been
 // allocated for it, taking into account if the container should run
 // with hyperthreads hidden. The CPUs of its DRA claims are added as they
@@ -572,20 +607,24 @@ func (p *policy) applyGrant(grant Grant) {
 
 	mems := libmem.NodeMask(0)
 	if opt.PinMemory {
-		mems = grant.GetMemoryZone()
+		mems = grant.CpusetMems()
 	}
 
+	// The claimed CPUs are added to the container's own CPUs. A container
+	// with claimed CPUs and no CPU request of its own runs on its claims only.
 	claimed := grant.ClaimedCPUs()
+	own := cpus
+	if !claimed.IsEmpty() && cpuPortion == 0 {
+		own = exclusive
+	}
 
 	if opt.PinCPU {
 		if cpuType == cpuPreserve {
 			log.Infof("  => preserving %s cpuset %s", container.PrettyName(), container.GetCpusetCpus())
 		} else if !claimed.IsEmpty() {
-			// The claimed CPUs are added to the container's own CPUs. A
-			// container with no CPU request of its own runs on its claims only.
-			own, label := exclusive, "claimed"
+			label := "claimed"
 			if cpuPortion > 0 {
-				own, label = cpus, kind+"+claimed"
+				label = kind + "+claimed"
 			} else if !exclusive.IsEmpty() {
 				label = "exclusive+claimed"
 			}
@@ -649,14 +688,11 @@ func (p *policy) applyGrant(grant Grant) {
 	}
 
 	// A memory policy can only be set for a new container. Its nodes are
-	// resolved for the CPUs the container runs on: its own CPUs, if any, and
-	// its claimed CPUs. Preserved or unpinned CPUs and preserved memory are
-	// read from the container.
+	// resolved for the CPUs the container runs on: its own CPUs and its
+	// claimed CPUs. They are also resolved for its memory nodes. These
+	// include its claimed memory nodes. Preserved or unpinned CPUs and
+	// preserved memory are read from the container.
 	if mpol := grant.ClaimedMemoryPolicy(); mpol != nil && container.GetState() == cache.ContainerStateCreating {
-		own := exclusive
-		if cpuPortion > 0 {
-			own = cpus
-		}
 		runsOn := own.Union(claimed)
 		if cpuType == cpuPreserve || !opt.PinCPU {
 			runsOn, _ = cpuset.Parse(container.GetCpusetCpus())
@@ -710,7 +746,7 @@ func (p *policy) updateMemoryZones(updates map[string]libmem.NodeMask) {
 			log.Infof("updating memory allocation for %s to %s", g.GetContainer().PrettyName(), z)
 			g.SetMemoryZone(z)
 			if opt.PinMemory {
-				g.GetContainer().SetCpusetMems(z.MemsetString())
+				g.GetContainer().SetCpusetMems(g.CpusetMems().MemsetString())
 			}
 		}
 	}
