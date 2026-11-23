@@ -1,0 +1,7 @@
+# A live demo writes run/ (state and logs) and captures/. Git ignores them.
+# testdata/ (the selftest samples) and bin/tools/ (the pod tools) are part of
+# the demo. The rules in the directories above must not hide them.
+run/
+captures/
+!testdata/
+!bin/tools/
