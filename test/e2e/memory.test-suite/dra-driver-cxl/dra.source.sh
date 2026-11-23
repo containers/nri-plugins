@@ -1617,11 +1617,12 @@ dra-local-shared-cleanup() {
 }
 
 dra-driver-restart() {
-    # Usage: dra-driver-restart VMDIR
+    # Usage: dra-driver-restart VMDIR [COMMAND]
     #
     # Restart the driver on the node of the VM of VMDIR. First store the log of
     # its pod as $TEST_OUTPUT_DIR/nri-dra-driver-cxl.<vm>.<pod>.log and delete
-    # the pod. Then wait until the DaemonSet runs a new, Ready pod there and
+    # the pod. COMMAND runs in the VM right before the deletion, in the same
+    # shell, so no time passes between them. Then wait until the DaemonSet runs a new, Ready pod there and
     # the node has what dra-driver-wait waits for. If a trace runs, make it
     # follow the log of the new pod (dra-trace-driver-follow). Set
     # DRA_DRIVER_POD to the new pod.
@@ -1631,7 +1632,7 @@ dra-driver-restart() {
         error "dra-driver-restart: $DRA_DAEMONSET does not run on $(vmdir-name "$vmdir")"
     vmdir-command-q "$vmdir" "kubectl logs -n kube-system $old -c $DRA_CONTAINER" > "$TEST_OUTPUT_DIR/$DRA_CONTAINER.$label.$old.log" 2>&1
     echo "dra-driver-restart $label: log of $old in $TEST_OUTPUT_DIR/$DRA_CONTAINER.$label.$old.log"
-    vmdir-command "$vmdir" "kubectl delete pod -n kube-system $old --wait=true --timeout=60s" ||
+    vmdir-command "$vmdir" "${2:+$2 && }kubectl delete pod -n kube-system $old --wait=true --timeout=60s" ||
         command-error "cannot delete the pod $old of $DRA_DAEMONSET in $label"
     DRA_DRIVER_POD=""
     retry-until --timeout 120 --interval 1 --message "$label: a new Ready pod of $DRA_DAEMONSET" \
