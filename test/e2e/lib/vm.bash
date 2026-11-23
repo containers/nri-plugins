@@ -1151,24 +1151,36 @@ Host $aliases
 EOF
 }
 
+vm-sed-escape() {
+    # Usage: vm-sed-escape STRING
+    #
+    # Print STRING escaped for the replacement of a sed s command, so that
+    # the replacement is exactly STRING. The command can use any of the
+    # delimiters / | and :. Without the escape, a "&" in STRING would insert
+    # the matched text.
+    printf '%s\n' "$1" | sed -e 's/[\\\/&|:]/\\&/g'
+}
+
 vm-write-env-file() {
-    # Usage: vm-write-env-file VAGRANTDIR [NO_PROVISION]
+    # Usage: vm-write-env-file VAGRANTDIR [NO_PROVISION [VM_UUID]]
     #
     # Write the dotenv file of a run, unless it is already there, and keep its
-    # provisioning flag in step.
+    # provisioning flag in step. VM_UUID is the SMBIOS system UUID of the VM,
+    # and the file records it.
     #
     # A host which is not a VM needs it too: the proxy settings are read back
     # out of it.
-    local vagrantdir="$1" no_provision="${2:-}"
+    local vagrantdir="$1" no_provision="${2:-}" vm_uuid="${3:-}"
     local files="$nri_resource_policy_src/test/e2e/files"
-    local SSH_PORT ESCAPED_PROXY
+    local SSH_PORT ESCAPED_PROXY ESCAPED_QEMU_BIN
 
     if [ ! -f "$vagrantdir/env" ]; then
+	ESCAPED_QEMU_BIN=$(vm-sed-escape "${qemu_bin:-}")
 	# Get a random port between 50023 - 52071 to be used to access the VM
 	SSH_PORT="$[ $RANDOM % 2048 + 50023 ]"
 
 	if [ ! -z "${proxy:-}" ]; then
-	    ESCAPED_PROXY=$(printf '%s\n' "$proxy" | sed -e 's/[\/&]/\\&/g')
+	    ESCAPED_PROXY=$(vm-sed-escape "$proxy")
 
 	    sed -e "s/\#PROXY=\"\"/PROXY=\"$ESCAPED_PROXY\"/g" \
 		-e "s/\#HTTP/HTTP/g" \
@@ -1177,6 +1189,8 @@ vm-write-env-file() {
 		-e "s/SSH_PORT=/SSH_PORT=$SSH_PORT/g" \
                 -e "s:CACHE_DIR=:CACHE_DIR=\"${CACHE_DIR:-}\":g" \
                 -e "s:E2E_NO_PROVISION=:E2E_NO_PROVISION=$no_provision:g" \
+                -e "s:QEMU_BIN=:QEMU_BIN=\"$ESCAPED_QEMU_BIN\":g" \
+                -e "s:VM_UUID=:VM_UUID=$vm_uuid:g" \
 		"$files/env.in" > "$vagrantdir/env"
 	else
 	    sed -e "s/DNS_NAMESERVER=\"\"/DNS_NAMESERVER=\"${dns_nameserver:-}\"/g" \
@@ -1184,6 +1198,8 @@ vm-write-env-file() {
 		-e "s/SSH_PORT=/SSH_PORT=$SSH_PORT/g" \
                 -e "s:CACHE_DIR=:CACHE_DIR=\"${CACHE_DIR:-}\":g" \
                 -e "s:E2E_NO_PROVISION=:E2E_NO_PROVISION=$no_provision:g" \
+                -e "s:QEMU_BIN=:QEMU_BIN=\"$ESCAPED_QEMU_BIN\":g" \
+                -e "s:VM_UUID=:VM_UUID=$vm_uuid:g" \
 		"$files/env.in" > "$vagrantdir/env"
 	fi
     fi
@@ -1964,6 +1980,40 @@ vm-setup() {
     local MEM=$(echo $VM_QEMU_CPUMEM | sed 's/MACHINE:.*CPU:.*SMP:.*MEM:-m \([^|]*\).*/\1/g')
     local EXTRA_ARGS=$(echo $VM_QEMU_CPUMEM | sed 's/MACHINE:.*CPU:.*SMP:.*MEM:.*EXTRA:\([^|]*\).*/\1/g')
     local EXTRA_ARGS+="${EXTRA_ARGS:+,} \"-monitor\", \"unix:monitor.sock,server,nowait\""
+    # Give the VM two QMP sockets, because a QMP socket serves one client at
+    # a time. qmp.sock is for clients that keep the connection open, such as
+    # a CXL memory pool emulator that waits for device events. qmp-e2e.sock
+    # is for vm-qmp, which connects for one command at a time. Qemu creates
+    # the sockets in the output directory, its working directory.
+    EXTRA_ARGS+=", \"-qmp\", \"unix:qmp.sock,server,nowait\", \"-qmp\", \"unix:qmp-e2e.sock,server,nowait\""
+
+    # Give the VM an SMBIOS system UUID. It is a version 5 UUID of the VM
+    # name, so the host knows it without asking the VM. The VM sees it in
+    # /sys/class/dmi/id/product_uuid, and kubelet reports it as
+    # node.status.nodeInfo.systemUUID, so tools on the host can map
+    # Kubernetes nodes to qemu processes. The env file records it as
+    # VM_UUID. cloud-init takes a UUID that starts with "ec2" as the mark of
+    # an EC2 instance, so in that case the UUID is the hash of "<VM name>-1",
+    # "<VM name>-2" and so on instead.
+    local vm_uuid
+    vm_uuid=$(python3 -c '
+import sys, uuid
+name, suffix = sys.argv[1], 0
+vm_uuid = uuid.uuid5(uuid.NAMESPACE_DNS, name)
+while str(vm_uuid).startswith("ec2"):
+    suffix += 1
+    vm_uuid = uuid.uuid5(uuid.NAMESPACE_DNS, "%s-%d" % (name, suffix))
+print(vm_uuid)' "$vmname") || error "cannot create UUID for VM $vmname"
+    EXTRA_ARGS+=", \"-uuid\", \"$vm_uuid\""
+
+    # qemu_bin, if set when the VM is created, is the qemu that runs the VM,
+    # for instance a development build. The env file records it, so every
+    # later vagrant up uses the same qemu. A VM that has an env file already
+    # ignores qemu_bin (see the warning below), so the check below skips it.
+    if [ -n "$qemu_bin" ] && [ ! -f "$vagrantdir/env" ] &&
+           { [[ "$qemu_bin" != /* ]] || [ ! -x "$qemu_bin" ]; }; then
+        error "qemu_bin=$qemu_bin is not an absolute path of an executable"
+    fi
 
     case $efi in
         "") ;;
@@ -1996,6 +2046,7 @@ vm-setup() {
     fi
 
     VM_MONITOR="(cd \"$output_dir\" && socat STDIO unix-connect:monitor.sock)"
+    VM_QMP="$output_dir/qmp-e2e.sock"
 
     if [ "$vagrant_debug" == "1" ]; then
 	echo "MACHINE: $MACHINE"
@@ -2019,7 +2070,7 @@ vm-setup() {
 	    -e "s/QEMU_CPU/$CPU/" \
 	    -e "s/QEMU_SMP/$SMP/" \
 	    -e "s/QEMU_MEM/$MEM/" \
-	    -e "s|QEMU_EXTRA_ARGS|$EXTRA_ARGS|" \
+	    -e "s|QEMU_EXTRA_ARGS|$(vm-sed-escape "$EXTRA_ARGS")|" \
             -e "s:QEMU_DIR:$qemu_dir:" \
             -e "s|^.*config.vm.box_url.*$|$CUSTOM_IMAGE|g" \
 	    "$files/Vagrantfile.in" > "$vagrantdir/Vagrantfile.erb"
@@ -2029,7 +2080,18 @@ vm-setup() {
 	sed -e "s/SERVER_NAME/$vmname/g" -e "s/DISTRO/$distro_name/g" "$files/Makefile.in" > "$vagrantdir/Makefile"
     fi
 
-    vm-write-env-file "$vagrantdir" "$e2e_no_provision"
+    vm-write-env-file "$vagrantdir" "$e2e_no_provision" "$vm_uuid"
+    if [ -n "$qemu_bin" ] && ! grep -qx "QEMU_BIN=\"$qemu_bin\"" "$vagrantdir/env"; then
+        echo "WARNING: ignoring qemu_bin=$qemu_bin, the VM exists already." \
+             "Its qemu is QEMU_BIN in $vagrantdir/env." >&2
+    fi
+
+    # Record the VM network of the topology, if it has one, in the env file
+    # and add it to NO_PROXY there.
+    if [ -n "$vm_network" ]; then
+        vm-vmnet-record "$vagrantdir" "$vm_network" ||
+            error "cannot record VM network $vm_network in $vagrantdir/env"
+    fi
 
     # Reads the env file, so it has to come after that file is written.
     vm-write-ansible-vars "$vagrantdir"
@@ -2043,6 +2105,23 @@ vm-setup() {
         vm-mark-provisioning "$vagrantdir"
     fi
 
+    # Allow transparent huge pages for the qemu of the VM, whatever Ruby
+    # does to its own process. An existing VM gets them when its qemu starts
+    # next.
+    vm-thp-patch-vagrantfile "$vagrantdir/Vagrantfile.erb" ||
+        error "cannot enable transparent huge pages in $vagrantdir/Vagrantfile.erb"
+    vm-thp-patch-vagrantfile "$vagrantdir/Vagrantfile" ||
+        error "cannot enable transparent huge pages in $vagrantdir/Vagrantfile"
+
+    # Add the NIC of the VM network of the topology, if it has one, to the
+    # qemu arguments. An existing VM gets the NIC when its qemu starts next.
+    if [ -n "$vm_network" ]; then
+        vm-vmnet-patch-vagrantfile "$vagrantdir/Vagrantfile.erb" "$vagrantdir" ||
+            error "cannot add the NIC of VM network $vm_network to $vagrantdir/Vagrantfile.erb"
+        vm-vmnet-patch-vagrantfile "$vagrantdir/Vagrantfile" "$vagrantdir" ||
+            error "cannot add the NIC of VM network $vm_network to $vagrantdir/Vagrantfile"
+    fi
+
     (cd "$vagrantdir";
      export ANSIBLE_PIPELINING=True;
      # Make sure the vagrant plugins are installed
@@ -2052,6 +2131,16 @@ vm-setup() {
 	 vagrant init ${vagrant_debug:+--debug} --template Vagrantfile $box_name || \
              error "failed to vagrant init $box_name"
      fi
+
+     # Create the directories of file-backed memory, such as CXL memory
+     # shared with other VMs, because qemu creates the files but not their
+     # directories. Do it on every start, before any vagrant up starts qemu,
+     # because a tmpfs may have lost the directories after the VM creation.
+     local mem_path
+     while IFS= read -r mem_path; do
+         mkdir -p "$(dirname "$mem_path")" ||
+             error "cannot create directory for qemu memory backend file $mem_path"
+     done < <(grep -o 'mem-path=[^,"]*' Vagrantfile | sed 's/^mem-path=//')
 
      # If you want to force provisioning of already provisioned vm,
      # then you can set provision=1 when calling e2e test script.
@@ -2141,6 +2230,182 @@ vm-ansible-login-args() {
     # private_key may be under qemu/ or libvirt/ directory
     printf '%s\n' "-u" "vagrant" \
            "--private-key=$(echo "$vagrantdir/.vagrant/machines/${vm}"/*/private_key)"
+}
+
+# A VM network connects the VMs of the topologies that set vm_network (in
+# vm_network.var.sh of the topology). Each VM gets a second virtio NIC on a
+# root port of its own. A qemu socket netdev on a multicast group of the host
+# loopback backs the NIC, so it needs no host privileges, allows any number
+# of VMs and sends nothing out of the host. The VM keeps its slirp NIC for
+# all other traffic. vm-setup adds the NIC to the qemu command line, and
+# vm-vmnet-ensure (lib/k8s.bash) configures it in the VM.
+VMNET_CIDR_PREFIX=10.76
+VMNET_PREFIX_LEN=16
+
+vm-vmnet-values() {
+    # Usage: vm-vmnet-values VMDIR NETWORK
+    #
+    # Print the settings of the VM in output directory VMDIR on VM network
+    # NETWORK as the env file lines VMNET_NAME, VMNET_MCAST, VMNET_MAC and
+    # VMNET_IP. The function derives the values and has no configuration.
+    # The multicast group and port come from the user, the e2e output root
+    # (the parent of VMDIR) and NETWORK, so the VMs of two users or of two
+    # checkouts never share a segment. Set vm_network_mcast=GROUP:PORT to
+    # override the group and port. The MAC and the IP address (in
+    # $VMNET_CIDR_PREFIX.0.0/$VMNET_PREFIX_LEN) come from VM_UUID in
+    # VMDIR/env, so they depend on the VM name only.
+    local vmdir="$1" network="$2" vm_uuid
+    vm_uuid=$(sed -n 's/^VM_UUID=//p' "$vmdir/env" 2>/dev/null)
+    [ -n "$vm_uuid" ] || {
+        echo "vm-vmnet-values: no VM_UUID in $vmdir/env" >&2
+        return 1
+    }
+    python3 - "$vmdir" "$network" "$vm_uuid" "${vm_network_mcast:-}" "$VMNET_CIDR_PREFIX" <<'EOF'
+import hashlib, os, sys, uuid
+vmdir, network, vm_uuid, mcast, prefix = sys.argv[1:6]
+root = os.path.dirname(os.path.realpath(vmdir))
+h = hashlib.sha256(("%d:%s:%s" % (os.getuid(), root, network)).encode()).digest()
+if not mcast:
+    mcast = "239.255.%d.%d:%d" % (h[0], h[1], 17600 + (h[2] * 256 + h[3]) % 2000)
+b = uuid.UUID(vm_uuid).bytes
+c, d = b[3], b[4]
+if (c, d) == (0, 0):
+    d = 1
+elif (c, d) == (255, 255):
+    d = 254
+print("VMNET_NAME=%s" % network)
+print("VMNET_MCAST=%s" % mcast)
+print("VMNET_MAC=52:54:00:%02x:%02x:%02x" % (b[0], b[1], b[2]))
+print("VMNET_IP=%s.%d.%d" % (prefix, c, d))
+EOF
+}
+
+vm-vmnet-get() {
+    # Usage: vm-vmnet-get VMDIR VAR
+    #
+    # Print VAR (VMNET_NAME, VMNET_MCAST, VMNET_MAC or VMNET_IP) from the
+    # env file of the VM in VMDIR, or nothing if the file has no VAR.
+    sed -n "s/^$2=//p" "$1/env" 2>/dev/null | tail -n 1
+}
+
+vm-vmnet-record() {
+    # Usage: vm-vmnet-record VMDIR NETWORK
+    #
+    # Record the VM network settings of the VM in VMDIR in its env file,
+    # unless the file has them, and add the network to NO_PROXY there. Fail
+    # if the VM is in another VM network.
+    local vmdir="$1" network="$2" old cidr="$VMNET_CIDR_PREFIX.0.0/$VMNET_PREFIX_LEN"
+    old=$(vm-vmnet-get "$vmdir" VMNET_NAME)
+    if [ -n "$old" ] && [ "$old" != "$network" ]; then
+        echo "vm-vmnet-record: $(basename "$vmdir") is in VM network $old, not $network" >&2
+        return 1
+    fi
+    if [ -z "$old" ]; then
+        vm-vmnet-values "$vmdir" "$network" >> "$vmdir/env" || return 1
+    fi
+    if grep -q '^NO_PROXY="' "$vmdir/env" && ! grep -q "^NO_PROXY=\".*$cidr" "$vmdir/env"; then
+        sed -i "s#^NO_PROXY=\"\([^\"]*\)\"#NO_PROXY=\"\1,$cidr\"#" "$vmdir/env" || return 1
+    fi
+}
+
+vm-thp-patch-vagrantfile() {
+    # Usage: vm-thp-patch-vagrantfile FILE
+    #
+    # Add Ruby code to FILE, a Vagrantfile or Vagrantfile.erb, that allows
+    # transparent huge pages (THP) again in the vagrant process, and so in the
+    # qemu that vagrant-qemu starts from it. Do nothing if FILE has the code
+    # already. Fail and leave FILE as it was if FILE has no line to put the
+    # code after, or if FILE is not valid Ruby with the code.
+    local file="$1" patch="$1.thp-patch.rb" patched="$1.thp-patched"
+    local anchor="ENV['VAGRANT_DEFAULT_PROVIDER'] = 'qemu'"
+    [ -f "$file" ] || return 0
+    grep -q 'PR_SET_THP_DISABLE' "$file" && return 0
+    grep -qxF "$anchor" "$file" || {
+        echo "vm-thp-patch-vagrantfile: no VAGRANT_DEFAULT_PROVIDER line in $file to put it after" >&2
+        return 1
+    }
+    # When the host's THP mode is "always", Ruby calls
+    # prctl(PR_SET_THP_DISABLE, 1) at its start. The process and its children
+    # then get no huge pages (THP_enabled: 0 in /proc/PID/status), so the
+    # guest RAM and any file-backed memory of a VM, including the backing
+    # files of CXL memory devices, would have 4 KiB pages only. The patch goes
+    # into the Vagrantfile of the VM, not into files/Vagrantfile.in, because
+    # Vagrantfile.in belongs to the box recipe, and editing it would change
+    # the box key without changing the box.
+    cat > "$patch" <<'EOF'
+
+# Ruby disables transparent huge pages (THP) for its own process when the
+# host sets THP to "always". The qemu that vagrant-qemu starts from this
+# process inherits that, so its guest RAM and file-backed memory would have
+# 4 KiB pages only. Allow THP again before any qemu starts. The
+# PR_SET_THP_DISABLE prctl clears the flag when called as (41, 0, 0, 0, 0).
+begin
+  require 'fiddle'
+  prctl = Fiddle::Function.new(Fiddle.dlopen(nil)['prctl'],
+                               [Fiddle::TYPE_INT] + [Fiddle::TYPE_LONG] * 4,
+                               Fiddle::TYPE_INT)
+  warn "prctl(PR_SET_THP_DISABLE, 0) failed, qemu runs without THP" unless prctl.call(41, 0, 0, 0, 0) == 0
+rescue LoadError, StandardError => e
+  warn "cannot allow THP for qemu: #{e.message}"
+end
+EOF
+    # Write the patched text to a copy of FILE, and replace FILE with the copy
+    # only after the copy is valid Ruby.
+    cp -p "$file" "$patched" &&
+        awk -v anchor="$anchor" -v patch="$patch" '{ print } $0 == anchor { while ((getline line < patch) > 0) print line; close(patch) }' "$file" > "$patched" || {
+        rm -f "$patch" "$patched"
+        return 1
+    }
+    rm -f "$patch"
+    if command -v ruby >/dev/null && ! ruby -c "$patched" >/dev/null; then
+        echo "vm-thp-patch-vagrantfile: $file is not valid Ruby after the patch" >&2
+        rm -f "$patched"
+        return 1
+    fi
+    mv "$patched" "$file" || return 1
+    echo "vm-thp-patch-vagrantfile: $file allows transparent huge pages for qemu"
+}
+
+vm-vmnet-patch-vagrantfile() {
+    # Usage: vm-vmnet-patch-vagrantfile FILE VMDIR
+    #
+    # Add the NIC of the VM network of the VM in VMDIR (VMNET_* in its env
+    # file) to the qemu arguments in FILE, a Vagrantfile or Vagrantfile.erb,
+    # unless FILE has the NIC. A running VM gets the NIC when its qemu starts
+    # next. The NIC has a root port of its own, after the devices of the
+    # topology, so it takes no CXL slot and moves no PCI address of another
+    # device. Fail and leave FILE as it was if FILE has no line to put the
+    # NIC before, or if FILE is not valid Ruby with the NIC.
+    local file="$1" vmdir="$2" patched="$1.vmnet-patched" mcast mac line
+    [ -f "$file" ] || return 0
+    grep -q 'id=vmnet0' "$file" && return 0
+    mcast=$(vm-vmnet-get "$vmdir" VMNET_MCAST)
+    mac=$(vm-vmnet-get "$vmdir" VMNET_MAC)
+    [ -n "$mcast" ] && [ -n "$mac" ] || {
+        echo "vm-vmnet-patch-vagrantfile: no VMNET_MCAST/VMNET_MAC in $vmdir/env" >&2
+        return 1
+    }
+    line="    qemu.extra_qemu_args += [\"-netdev\", \"socket,id=vmnet0,mcast=$mcast,localaddr=127.0.0.1\", \"-device\", \"pcie-root-port,id=rp_vmnet,bus=pcie.0,port=0xa,chassis=6\", \"-device\", \"virtio-net-pci,netdev=vmnet0,bus=rp_vmnet,mac=$mac\"] # VM network $(vm-vmnet-get "$vmdir" VMNET_NAME)"
+    grep -q '^ *qemu\.disk_resize' "$file" || {
+        echo "vm-vmnet-patch-vagrantfile: no qemu.disk_resize line in $file to put the NIC before" >&2
+        return 1
+    }
+    # Write the patched text to a copy of FILE, and replace FILE with the copy
+    # only after the copy is valid Ruby. A FILE left patched but invalid
+    # would pass the id=vmnet0 check above on the next call.
+    cp -p "$file" "$patched" &&
+        sed "/^ *qemu\.disk_resize/i\\
+$line" "$file" > "$patched" || {
+        rm -f "$patched"
+        return 1
+    }
+    if command -v ruby >/dev/null && ! ruby -c "$patched" >/dev/null; then
+        echo "vm-vmnet-patch-vagrantfile: $file is not valid Ruby after the patch" >&2
+        rm -f "$patched"
+        return 1
+    fi
+    mv "$patched" "$file" || return 1
+    echo "vm-vmnet-patch-vagrantfile: added the NIC of VM network $(vm-vmnet-get "$vmdir" VMNET_NAME) ($mac, $mcast) to $file"
 }
 
 vm-play() {
@@ -2256,8 +2521,8 @@ vm-reboot() { # script API
         fi
 
         if [ $_shutdown = 0 ]; then
-            for _pid in $(lsof -Fp monitor.sock 2>/dev/null); do
-                kill ${_pid#p} || :
+            for _pid in $(vm-qemu-pid "$_vagrantdir"); do
+                kill $_pid || :
             done
             sleep 3
             vagrant status 2>/dev/null | grep running || {
@@ -2267,8 +2532,8 @@ vm-reboot() { # script API
         fi
 
         if [ $_shutdown = 0 ]; then
-            for _pid in $(lsof -Fp monitor.sock 2>/dev/null); do
-                kill -9 ${_pid#p} || :
+            for _pid in $(vm-qemu-pid "$_vagrantdir"); do
+                kill -9 $_pid || :
             done
             sleep 3
             vagrant status 2>/dev/null | grep running || {
@@ -2286,6 +2551,23 @@ vm-reboot() { # script API
         vagrant up --no-provision
     )
     deadline=$_deadline host-wait-vm-ssh-server $_vagrantdir
+}
+
+vm-qemu-pid() { # script API
+    # Usage: vm-qemu-pid [VAGRANTDIR]
+    #
+    # Print the process id of the qemu of the VM in VAGRANTDIR, the output
+    # directory. The default is $OUTPUT_DIR.
+    #
+    # The function finds the process by the path of the disk image of the VM,
+    # which is in VAGRANTDIR, because the other parts of the qemu command
+    # lines do not tell VMs apart. Every qemu has the same relative socket
+    # paths and works in "/" after daemonizing, and the executable can have
+    # any name, because qemu_bin is any path.
+    local _dir
+    _dir="$(realpath "${1:-$OUTPUT_DIR}")"
+    # pgrep reads the pattern as a regular expression, so sed escapes the path.
+    pgrep -f "file=$(sed -e 's/[][\\.*^$+?(){}|]/\\&/g' <<< "$_dir")/\\.vagrant/machines/" || true
 }
 
 vm-cpu-hotplug() { # script API
@@ -2336,12 +2618,14 @@ vm-cxl-hw() { # script API
     for plugged_id in $(vm-monitor "info qtree -b" | awk -F\" '/dev: cxl-type3/{print $2}' | sed 's/\.hp.*//g'); do
         plugged[$plugged_id]=1
     done
-    vm-monitor "info memdev" | awk '/ beram_cxl_memdev/{print $3}' | while read beram_id; do
-        read dev bus sn <<< "$(sed -e 's/^beram_\(cxl_memdev[0-9]\+\)__bus_\(.*\)__sn_\(.*\)$/\1 \2 \3/g' <<< "$beram_id")"
+    # A device backend is beram_* (memory-backend-ram) or befile_*
+    # (memory-backend-file), as topology2qemuopts.py creates them.
+    vm-monitor "info memdev" | awk '/ be(ram|file)_cxl_memdev/{print $3}' | while read be_id; do
+        read dev bus sn <<< "$(sed -e 's/^be\(ram\|file\)_\(cxl_memdev[0-9]\+\)__bus_\(.*\)__sn_\(.*\)$/\2 \3 \4/g' <<< "$be_id")"
         echo -n "$dev"
         [ "$show_bus" = 1 ] && echo -n " bus=$bus"
         [ "$show_sn" = 1 ] && echo -n " sn=$sn"
-        [ "$show_be" = 1 ] && echo -n " volatile-memdev=$beram_id"
+        [ "$show_be" = 1 ] && echo -n " volatile-memdev=$be_id"
         [ "${plugged[$dev]}" = 1 ] && echo -n " plugged"
         echo
     done
@@ -2508,6 +2792,89 @@ vm-monitor() { # script API
         error "sending command to Qemu monitor failed"
     fi
     echo ""
+}
+
+vm-qmp() { # script API
+    # Usage: vm-qmp COMMAND [ARGUMENTS_JSON]
+    #        vm-qmp QMP_REQUEST_JSON
+    #
+    # Execute COMMAND on the Qemu Machine Protocol (QMP) monitor and print
+    # the response, {"return": ...} or {"error": ...}, as one line of JSON.
+    # Return a non-zero exit status if the response is an error. Fail the
+    # test if no response arrives in ${qmp_timeout:-30} seconds. Events that
+    # qemu sends before the response are not printed.
+    #
+    # vm-qmp has its own QMP socket, so it works while another QMP client is
+    # connected to qmp.sock in the output directory.
+    #
+    # Examples:
+    #   vm-qmp query-version
+    #   vm-qmp qom-list '{"path": "/machine/peripheral"}'
+    #   vm-qmp '{"execute": "query-memdev"}'
+    local rv
+    [ -n "$VM_QMP" ] ||
+        error "VM is not running"
+    [ -S "$VM_QMP" ] ||
+        error "QMP socket $VM_QMP not found, VM created without it?"
+    python3 - "$VM_QMP" "$1" "$2" "${qmp_timeout:-30}" <<'EOF'
+import json, os, socket, sys, time
+
+sock_path, command, arguments, timeout = sys.argv[1:5]
+if command.lstrip().startswith("{"):
+    request = json.loads(command)
+else:
+    request = {"execute": command}
+    if arguments:
+        request["arguments"] = json.loads(arguments)
+
+try:
+    # One deadline covers the whole exchange, because a socket timeout
+    # limits only the wait for the next message, and every event that qemu
+    # sends would start that wait again.
+    deadline = time.monotonic() + float(timeout)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(float(timeout))
+    # Connect by the file name from the socket's directory, because the
+    # absolute path of a socket in an output directory may be too long for
+    # connect().
+    os.chdir(os.path.dirname(sock_path))
+    s.connect(os.path.basename(sock_path))
+    f = s.makefile("rwb")
+
+    def send(msg):
+        f.write(json.dumps(msg).encode() + b"\n")
+        f.flush()
+
+    def receive():
+        """Return the next greeting or response and skip events."""
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("no response in %s seconds" % timeout)
+            s.settimeout(remaining)
+            line = f.readline()
+            if not line:
+                raise EOFError("connection closed by qemu")
+            msg = json.loads(line)
+            if "QMP" in msg or "return" in msg or "error" in msg:
+                return msg
+
+    receive()
+    send({"execute": "qmp_capabilities"})
+    receive()
+    send(request)
+    response = receive()
+except Exception as e:
+    print("vm-qmp: %s: %s" % (sock_path, e), file=sys.stderr)
+    sys.exit(2)
+print(json.dumps(response))
+sys.exit(1 if "error" in response else 0)
+EOF
+    rv=$?
+    if [ "$rv" = "2" ]; then
+        error "sending command to Qemu QMP monitor failed"
+    fi
+    return $rv
 }
 
 vm-run-until() { # script API
@@ -3252,22 +3619,24 @@ wait-for-node-ready() {
     local now=$(date +%s)
     local deadline=$(($now + 5 * 60))
 
+    # Ask the API server itself whether it is ready, instead of looking for
+    # its container in this VM, because the API server runs on the control
+    # plane VM of the cluster, and that is another VM when this VM is a
+    # worker.
     while true; do
-        vm-command "crictl ps | grep kube-apiserver | grep Running"
-        if ! grep -q Running <<< $COMMAND_OUTPUT; then
-            sleep 5
-        else
+        vm-command "kubectl get --raw=/readyz --request-timeout=10s 2>&1"
+        if grep -q "^ok" <<< $COMMAND_OUTPUT; then
             vm-command "kubectl wait --for=condition=Ready=True nodes/$VM_HOSTNAME --timeout=15s"
             if grep -q "condition met" <<< $COMMAND_OUTPUT; then
                 break
             fi
-
-            sleep 1
-            now=$(date +%s)
-            if [ $now -gt $deadline ]; then
-                command-error "failed to wait for VM k8s node to get ready"
-            fi
         fi
+
+        now=$(date +%s)
+        if [ $now -gt $deadline ]; then
+            command-error "failed to wait for VM k8s node to get ready"
+        fi
+        sleep 1
     done
 }
 
