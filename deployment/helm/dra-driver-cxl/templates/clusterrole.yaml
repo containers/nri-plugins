@@ -1,0 +1,24 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: nri-dra-driver-cxl
+  labels:
+    {{- include "nri-plugin.labels" . | nindent 4 }}
+rules:
+- apiGroups: [""]
+  resources: ["nodes"]
+  verbs: ["get"]
+- apiGroups: ["resource.k8s.io"]
+  resources: ["resourceslices"]
+  verbs: ["list", "watch", "create", "update", "delete"]
+- apiGroups: ["resource.k8s.io"]
+  resources: ["resourceclaims"]
+  # get is for Prepare and list is for the provenance of the memdevs. The
+  # other verbs are for the companion claims of leases.
+  verbs: ["get", "list"{{ if .Values.leases.enabled }}, "create", "delete"{{ end }}]
+{{- if .Values.leases.enabled }}
+# The companion pods of leases, in the requester's namespace.
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list", "create", "delete"]
+{{- end }}
