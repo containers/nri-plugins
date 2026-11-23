@@ -18,5 +18,6 @@
 // ListedPool. Probe, the address line probe of a local memdev, has a file of
 // its own and is not in the store's document. Every State field is an enum
 // with its transition table as data next to the type. fsm.Apply refuses a
-// transition that is not in the table.
+// transition that is not in the table. go generate renders the tables and the
+// record headers into docs/memory/cxl/states.md.
 package state
