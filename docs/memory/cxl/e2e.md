@@ -35,7 +35,9 @@ go test ./scripts/testing/fake-cxl-pool/...
 test90 is a module of its own (gofmbt). `go generate ./generate.go` in
 `cmd/plugins/dra-driver-cxl` renders [states.md](states.md) from the
 state tables; a test fails while the file is stale, and another one
-while a link of design.md into states.md names no heading.
+while a link of design.md into states.md names no heading. The demo has
+a selftest of its own
+([`demo01-share-write-read`](tree:/test/e2e/memory.test-suite/dra-driver-cxl/n4-cxl-shared-2/demo01-share-write-read)).
 
 ## The e2e setup
 
@@ -129,8 +131,8 @@ of its URL, and the framework uses it.
 
 Each set of patches is two commits on a public branch:
 
-| component | branch | e2e suite |
-|:----------|:-------|:----------|
+| component | branch | e2e suite and demo |
+|:----------|:-------|:-------------------|
 | qemu | [`5jL-fix-cxl-hot-remove`](https://github.com/askervin/qemu/commits/5jL-fix-cxl-hot-remove) of `askervin/qemu`, on qemu master (11.1.50) | **required** |
 | Linux, the guest kernel | [`5k8-dax-delete-resize-deadlock`](https://github.com/askervin/linux/commits/5k8-dax-delete-resize-deadlock) of `askervin/linux`, on v7.4-rc2 | optional |
 | kube-scheduler | [`5jr-dra-requeue`](https://github.com/askervin/kubernetes/commits/5jr-dra-requeue) of `askervin/kubernetes`, on `release-1.37` | optional |
@@ -190,8 +192,8 @@ The two commits fix two deadlocks in the dax bus driver
 The driver orders its own operations on the dax bus, so a deadlock
 needs another program that reads the mapping files or writes to a dax
 device while the driver works, such as `daxctl list -M`
-([Tools on the node](usage.md#tools-on-the-node)). The tests run no
-such program.
+([Tools on the node](usage.md#tools-on-the-node)). The tests and the
+demo run no such program.
 
 The framework builds the guest kernel from the source that
 `kernel_getsource` names, by default `vanilla`, the master branch of
@@ -338,6 +340,7 @@ the test reads commands from the terminal until `exit`.
 | `test21-dra-local-persistent` | a persistent local memdev: a block writer, `fsTypes`, read-write and read-only claims, an fs lease |
 | `test22-dra-admission-policy` | the admission policies of the chart, rule by rule |
 | `test90-mbt-stress` | model-based stress (gofmbt): pods, claims, leases, writes and faults chosen by a model, the cluster checked after each step; a long test, run with `skip_long_tests=no` |
+| `test98-demo-setup`, `test99-demo-teardown` | the setup and teardown of the demo ([demo.md](demo.md)); a run of the suite skips them |
 
 The tests need the ports 9909 to 9912 of the host for their pool
 servers. `test90-mbt-stress` takes its parameters (`MBT_DURATION`,
