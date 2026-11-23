@@ -1,0 +1,3 @@
+# Raw recordings of the qemu monitor: CRLF line ends and the terminal
+# escapes of its prompt, as the parser reads them.
+hmp-raw-*.txt -whitespace
