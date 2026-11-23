@@ -2212,10 +2212,30 @@ EOF
     # before letting the tests run. The waits need vm-command, so they cannot
     # happen before the ssh config above is in place.
     if [ -n "$use_cached_box" ] || [ -n "$package_box" ]; then
-        wait-for-node-ready
-        wait-for-cluster-recovery
-        wait-for-dns-ready
+        vm-wait-booted-cluster
     fi
+}
+
+vm-wait-booted-cluster() {
+    # Usage: vm-wait-booted-cluster
+    #
+    # Wait for the cluster of a VM that has just booted. A VM that runs its
+    # API server waits for its node and for the recovery of its node. It
+    # waits for the cluster DNS only if it is the only node of its cluster,
+    # because the DNS of a cluster of several VMs may run on VMs that are
+    # still stopped. The control plane of a worker may be in such a VM too.
+    # vm-k8s-reinit starts the other VMs of a cluster and waits for it.
+    if ! vm-command-q "[ -f /etc/kubernetes/manifests/kube-apiserver.yaml ]"; then
+        echo "$VM_HOSTNAME is a worker of a control plane in another VM: vm-k8s-reinit waits for that cluster"
+        return 0
+    fi
+    wait-for-node-ready
+    wait-for-cluster-recovery
+    if vm-command-q "[ \"\$(kubectl get nodes --no-headers 2>/dev/null | wc -l)\" -gt 1 ]"; then
+        echo "$VM_HOSTNAME is the control plane of a cluster of several VMs: vm-k8s-reinit starts them and waits for the cluster"
+        return 0
+    fi
+    wait-for-dns-ready
 }
 
 vm-ansible-login-args() {

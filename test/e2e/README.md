@@ -107,6 +107,19 @@ Before running E2E tests ensure that you have all the required components locall
     policies.test-suite balloons test10-health-checking : PASS
     ```
 
+## Transparent huge pages for the qemu of a VM
+
+If the host sets transparent huge pages (THP) to `always`, which
+`/sys/kernel/mm/transparent_hugepage/enabled` shows, Ruby turns THP off for
+its own process. The qemu that vagrant starts inherits that setting, so the
+guest RAM and any file-backed memory of the VM, such as the backing file of a
+CXL memory device, get 4 KiB pages only (`THP_enabled: 0` in
+`/proc/<qemu pid>/status`). To prevent this, `vm-setup` adds a few lines of
+Ruby to the `Vagrantfile` and the `Vagrantfile.erb` of every VM, new or
+existing, and the lines allow THP again (`vm-thp-patch-vagrantfile`). An
+existing VM gets huge pages when its qemu starts next. If the host sets THP to
+`madvise` or `never`, the lines have no effect.
+
 ## Caching a provisioned VM
 
 Most of the time a test run spends before the first test case goes into
@@ -172,6 +185,21 @@ Worth knowing:
   cluster DNS before running any test. It waits the same way after a test
   reboots the VM. Raise `CLUSTER_READY_TIMEOUT` (300 seconds by default) if a
   large topology needs longer.
+
+## Another qemu for a VM
+
+By default a VM runs in the qemu that `PATH` finds. To run a VM in another
+qemu, for instance a build with patches that a test suite needs, set
+`qemu_bin` to the absolute path of the qemu executable when the run creates
+the VM:
+
+```shell
+qemu_bin=/path/to/qemu-system-x86_64 ./run_tests.sh memory.test-suite/dra-driver-cxl
+```
+
+The VM keeps that qemu. The run records it as `QEMU_BIN` in the `env` file of
+the output directory, and later runs start the VM with it. They ignore
+`qemu_bin` and print a warning if it names another qemu.
 
 ## Reusing an output directory
 
@@ -945,6 +973,8 @@ available:
   | scheduling | `verify-sched`, `SCHED_*` |
   | generated test scripts | `run-generated-tests` |
   | ending the test early | `skip-test` |
+  | other VMs | `vmdir-of`, `vmdir-command`, `vmdir-put-file`, `vmdir-up`, `vmdir-restart` (`lib/k8s.bash`) |
+  | cluster shapes | `vm-k8s-reinit`, `vm-k8s-shape`, `vm-k8s-node-ip`, `vm-vmnet-ensure` (`lib/k8s.bash`) |
 
   Some of them are configured by variables a test case can set, notably
   `plugin_log_filter`, which restricts the log assertions to the log lines of
@@ -959,3 +989,43 @@ available:
 test suite directory and ending in the test case directory, `lib/test.bash`
 being the first one. Therefore a test case, or all test cases of a policy or a
 topology, can override any shared helper simply by redefining it.
+
+## Multi-node clusters
+
+Provisioning makes every VM a single-node cluster. A test can reshape
+existing VMs, for instance join two of them into one cluster and later split
+them again, with `vm-k8s-reinit` (`lib/k8s.bash`):
+
+```bash
+vm-k8s-reinit "$POOL_VM2_DIR $POOL_VM1_DIR"     # one cluster: VM2 control plane, VM1 worker
+vm-k8s-reinit "$POOL_VM2_DIR" "$POOL_VM1_DIR"   # two single-node clusters
+```
+
+Each argument describes one cluster as a list of VM names or output
+directories, and the first VM is the control plane. If a cluster has its shape
+already, `vm-k8s-reinit` leaves it alone, which is quick. It rebuilds every
+other cluster with `kubeadm reset`, `kubeadm init` and `kubeadm join`. A
+rebuild loses all cluster state, so the test deploys what it needs after the
+call, and a test suite should change the shape once, in its first test.
+`kubeadm init` reads the configuration that provisioning wrote in the control
+plane VM, `/root/kubeadm-config.yaml`, so the rebuilt cluster keeps its
+feature gates and kubelet settings. Pods run on every node, and every node
+has the admin kubeconfig. `vm-k8s-reinit` and `vm-vmnet-ensure` refuse to run
+against a host that is not a VM.
+
+The VMs of a multi-node cluster need a VM network. A topology gets one when
+its directory has a `vm_network.var.sh` file that sets `vm_network` to the name
+of the network. Each VM of such a topology gets a second NIC on a qemu
+multicast socket of the host loopback, which needs no host privileges. The
+framework derives the VM's address and MAC address and the network's
+multicast group, and it records them as `VMNET_*` in the `env` file of the VM.
+An existing VM gets the NIC in its `Vagrantfile`, and `vm-vmnet-ensure`
+restarts the VM once if its qemu has no such NIC yet. In a multi-node
+cluster the nodes use their VM network addresses. The bridge CNI of each node
+hands out addresses from the node's own pod CIDR only, and it routes the pod
+CIDRs of the other nodes through their VM network addresses. The bridge CNI is
+the only supported CNI.
+
+To bring the VMs back to single-node clusters by hand, call `vm-k8s-reinit`
+with one VM per cluster, for instance in the interactive mode of a test
+(`breakpoint`).
