@@ -21,7 +21,7 @@ VM at a time, used as system RAM or as a dax device there) or *shared*
 (the same backing file attached to several VMs, with the same serial in
 each, used as a dax device only), and *volatile* or *persistent*
 (persistent memory with a label storage area). The e2e suite and the demo
-of the CXL DRA driver use it.
+of the CXL DRA driver use it ([e2e.md](../../../docs/memory/cxl/e2e.md)).
 
 ## Build
 
@@ -92,7 +92,8 @@ The server scans `/proc/*/cmdline` for `qemu-system-*` processes:
 - `hotRemoveCapable: false` means that the qemu cannot complete a
   hot-remove from a `cxl-downstream` port. The device stays in qemu as a
   zombie until the VM restarts. Detach followed by attach needs a qemu
-  whose `cxl-downstream` ports have a power controller.
+  whose `cxl-downstream` ports have a power controller
+  ([e2e.md](../../../docs/memory/cxl/e2e.md#requirements)).
 
 `discovery.names` (path.Match patterns on VM names) and
 `discovery.slots` (patterns on the bus names of the CXL slots) say which
