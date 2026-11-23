@@ -1,0 +1,1229 @@
+// Copyright The NRI Plugins Authors. All Rights Reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/containers/nri-plugins/cmd/plugins/dra-driver-cxl/internal/klogtest"
+	"github.com/containers/nri-plugins/cmd/plugins/dra-driver-cxl/internal/state"
+	"github.com/containers/nri-plugins/cmd/plugins/dra-driver-cxl/internal/store"
+	"github.com/containers/nri-plugins/pkg/cxl/fsm"
+	"github.com/containers/nri-plugins/pkg/cxl/kernel"
+	"github.com/containers/nri-plugins/pkg/cxl/kernel/fake"
+)
+
+// TestRecoverPreparedVerifies checks the rows of the recovery table. A
+// PREPARED claim whose grants verify stays as it is.
+func TestRecoverPreparedVerifies(t *testing.T) {
+	v := pmemEnv(t, "ext4")
+	v.f.Plug(fake.MemdevSpec{Serial: serialA})
+	v.mustPrepare(poolDriver, "n", poolReq("n", 0, serialA, state.ModeNUMA, state.KindPool))
+	v.mustPrepare(poolDriver, "w", fsGrant("w", false, ""))
+	before := v.f.Commands()
+	out := v.restart()
+	if len(out.Released)+len(out.Kept)+len(out.Unrestored) > 0 || v.f.CommandsSince(before) != "" {
+		t.Fatalf("recovered %+v, commands %q", out, v.f.CommandsSince(before))
+	}
+	// The node mount is mounted again when it is gone, as in a new mount
+	// namespace.
+	direct := v.mount("w", 0).Path
+	if err := v.f.Kernel().Unmount(direct); err != nil {
+		t.Fatal(err)
+	}
+	if out := v.restart(); len(out.Unrestored) > 0 {
+		t.Fatalf("recovered %+v", out)
+	}
+	if mi, _ := v.f.Kernel().Mounted(direct); mi == nil {
+		t.Fatal("not mounted again")
+	}
+	v.check("mounted again")
+	v.mustUnprepare(poolDriver, "w")
+	v.mustUnprepare(poolDriver, "n")
+}
+
+// TestRecoverUnrestoredOfTwo checks a claim with grants on two persistent
+// memdevs whose block devices are other devices now. The start records the
+// first memdev's grant as REALISED_UNRESTORED and the preparation as
+// PREPARED_UNRESTORED. It then records the other grant, and the preparation
+// stays PREPARED_UNRESTORED.
+func TestRecoverUnrestoredOfTwo(t *testing.T) {
+	v := newEnv(t, fake.MemdevSpec{Serial: serialP, Pmem: gib}, fake.MemdevSpec{Serial: serialQ, Pmem: gib})
+	v.formatPmem("mem0", "ext4")
+	v.formatPmem("mem1", "ext4")
+	v.mustPrepare(poolDriver, "w", fsGrant("w", false, ""),
+		fsReq(poolReq("w", 1, serialQ, state.ModeFS, state.KindPoolPersistent), false, ""))
+	for i := range 2 {
+		g := v.grant("w", i)
+		if err := v.f.Kernel().Unmount(v.mount("w", i).Path); err != nil {
+			t.Fatal(err)
+		}
+		v.f.RenamePmem(string(g.Got.Region), fmt.Sprintf("pmem%d", 3+i), fmt.Sprintf("259:%d", 9+i))
+	}
+	both := []state.GrantRef{{Claim: "w"}, {Claim: "w", Result: 1}}
+	if out := v.restart(); !slices.Equal(out.Unrestored, both) {
+		t.Fatalf("recovered %+v", out)
+	}
+	wantPreparation(t, v, poolDriver, "w", state.PreparationUnrestored)
+	v.mustUnprepare(poolDriver, "w")
+	v.clean("unprepared")
+}
+
+// TestRecoverCutUnprepare checks a PREPARED claim that a stop cut in its
+// Unprepare. The grant is RELEASING at the start. The start releases nothing,
+// and the kubelet's Unprepare retry finishes the release.
+func TestRecoverCutUnprepare(t *testing.T) {
+	v := newEnv(t, fake.MemdevSpec{Serial: serialA})
+	v.mustPrepare(poolDriver, "c", poolReq("c", 0, serialA, state.ModeNUMA, state.KindPool))
+	v.cutAfter(1)
+	if !v.cut(func() { _ = v.unprepare(poolDriver, "c") }) {
+		t.Fatal("not cut")
+	}
+	out := v.restart()
+	if len(out.Released)+len(out.Kept) > 0 {
+		t.Fatalf("recovered %+v", out)
+	}
+	if g := v.grant("c", 0); g.State != state.GrantReleasing {
+		t.Fatalf("grant %s", g.State)
+	}
+	v.mustUnprepare(poolDriver, "c")
+	v.clean("unprepared")
+}
+
+// TestRecoverCutPrepare checks a PREPARING claim that a stop cut after the
+// driver made its region. The start releases the claim and leaves no region.
+// The preparation stays PREPARING with its results for the kubelet's retry,
+// which prepares the claim anew.
+func TestRecoverCutPrepare(t *testing.T) {
+	v := newEnv(t, fake.MemdevSpec{Serial: serialA})
+	v.f.After("cxl create-region", func() { panic(fake.ErrCut) })
+	if !v.cut(func() { _ = v.prepare(poolDriver, "c", poolReq("c", 0, serialA, state.ModeNUMA, state.KindPool)) }) {
+		t.Fatal("not cut")
+	}
+	v.f.After("cxl create-region", func() {})
+	logs := klogtest.Capture(t, 3)
+	out := v.restart()
+	if !slices.Equal(out.Released, []state.GrantRef{{Claim: "c"}}) {
+		t.Fatalf("recovered %+v", out)
+	}
+	for _, want := range []string{
+		"engine: claim ns/c (c), whose Prepare did not finish: releasing devices 0xa1",
+		"engine: claim ns/c (c): released, its Prepare again prepares its devices anew",
+	} {
+		if !strings.Contains(logs(), want) {
+			t.Errorf("no %q in\n%s", want, logs())
+		}
+	}
+	if p := v.records().Preparation(poolDriver, "c"); p == nil || p.State != state.PreparationPreparing || len(p.Results) != 1 {
+		t.Fatalf("preparation %+v", p)
+	}
+	if rs := v.f.Kernel().Regions("mem0"); len(rs) != 0 {
+		t.Fatalf("regions %v left at the start", rs)
+	}
+	v.check("recovered")
+	v.mustPrepare(poolDriver, "c", poolReq("c", 0, serialA, state.ModeNUMA, state.KindPool))
+	v.mustUnprepare(poolDriver, "c")
+	v.clean("unprepared")
+}
+
+// TestRecoverCutRollback checks a process stop inside a rollback. The start
+// releases the grant that the rollback left RELEASING. The preparation stays
+// PREPARING for the kubelet's retry.
+func TestRecoverCutRollback(t *testing.T) {
+	v := newEnv(t, fake.MemdevSpec{Serial: serialP, Pmem: gib}, fake.MemdevSpec{Serial: serialA})
+	v.formatPmem("mem0", "ext4")
+	v.f.FailCommand("cxl create-region", nil, errors.New("cxl region: cmd_create_region: failed"))
+	ref := state.GrantRef{Claim: "c"}
+	v.e.afterCommit = func() {
+		if g := v.records().Grant(ref); g != nil && g.State == state.GrantReleasing {
+			panic(fake.ErrCut)
+		}
+	}
+	reqs := []GrantRequest{fsGrant("c", true, ""), poolReq("c", 1, serialA, state.ModeDax, state.KindPool)}
+	if !v.cut(func() { _ = v.prepare(poolDriver, "c", reqs...) }) {
+		t.Fatal("not cut")
+	}
+	out := v.restart()
+	if !slices.Contains(out.Released, ref) || v.records().Grant(ref) != nil {
+		t.Fatalf("recovered %+v, grant %+v", out, v.records().Grant(ref))
+	}
+	if p := v.records().Preparation(poolDriver, "c"); p == nil || p.State != state.PreparationPreparing {
+		t.Fatalf("preparation %+v", p)
+	}
+	if rs := v.f.Kernel().Regions("mem0"); len(rs) > 0 {
+		t.Fatalf("regions %v left", rs)
+	}
+	v.mustPrepare(poolDriver, "c", reqs...)
+	v.mustUnprepare(poolDriver, "c")
+	v.clean("unprepared")
+}
+
+// TestRecoverClaimKeptInPart checks that the keep decision for a cut claim is
+// per memdev. A claim has grants on two memdevs. The start keeps the grant
+// whose region lies below a region of another memdev and releases the other
+// grant, and the preparation becomes KEPT. A repeated Prepare realises the
+// released part anew and reuses the kept region.
+func TestRecoverClaimKeptInPart(t *testing.T) {
+	v := newEnv(t, fake.MemdevSpec{Serial: serialA}, fake.MemdevSpec{Serial: serialB}, fake.MemdevSpec{Serial: serialC, HostBridge: 24})
+	free := poolReq("c", 0, serialC, state.ModeDax, state.KindPool)
+	below := poolReq("c", 1, serialA, state.ModeDax, state.KindPool)
+	if err := v.st.Commit(context.Background(), store.Durable, func(doc *store.Document) error {
+		doc.Preparations = append(doc.Preparations, state.Preparation{UID: "c", Driver: poolDriver, ClaimName: "ns/c",
+			State: state.PreparationPreparing, Results: []state.Result{grantResult("c", 0), grantResult("c", 1)}})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.e.PrepareGrants(context.Background(), []GrantRequest{free}); err != nil {
+		t.Fatal(err)
+	}
+	// The stop cuts the Prepare after the driver made the second
+	// region.
+	v.cutAfter(4)
+	if !v.cut(func() { _, _ = v.e.PrepareGrants(context.Background(), []GrantRequest{below}) }) {
+		t.Fatal("not cut")
+	}
+	k := v.f.Kernel()
+	d, _ := k.RootDecoder("mem1", kernel.RegionRAM)
+	above, err := k.CreateRegion(context.Background(), kernel.CreateRegionRequest{Memdev: "mem1", Decoder: d, Type: kernel.RegionRAM})
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept := k.Regions("mem0")
+	logs := klogtest.Capture(t, 3)
+	out := v.restart()
+	if !slices.Equal(out.Released, []state.GrantRef{{Claim: "c"}}) || !slices.Equal(out.Kept, []state.GrantRef{{Claim: "c", Result: 1}}) {
+		t.Fatalf("recovered %+v", out)
+	}
+	lines := logs()
+	for _, want := range []string{
+		"claim ns/c (c), whose Prepare did not finish: releasing devices 0xc1\n",
+		"claim ns/c (c): not releasing its devices at start: " + above + " lie above their regions",
+	} {
+		if !strings.Contains(lines, want) {
+			t.Errorf("no %q in\n%s", want, lines)
+		}
+	}
+	if strings.Contains(lines, "released, its Prepare again") {
+		t.Errorf("the claim is released whole:\n%s", lines)
+	}
+	if p := v.records().Preparation(poolDriver, "c"); p.State != state.PreparationKept {
+		t.Fatalf("preparation %s", p.State)
+	}
+	if g := v.grant("c", 1); g.State != state.GrantJournaled || len(kept) != 1 || g.Intent.Region != state.RegionRef(kept[0]) {
+		t.Fatalf("grant %+v, kept %v", g, kept)
+	}
+	if rs := k.Regions("mem2"); len(rs) > 0 {
+		t.Fatalf("the released part has %v", rs)
+	}
+	v.mustPrepare(poolDriver, "c", free, below)
+	if g := v.grant("c", 1); g.Got.Region != state.RegionRef(kept[0]) {
+		t.Fatalf("the kept region %v is not reused: %+v", kept, g)
+	}
+	if rs := k.Regions("mem2"); len(rs) != 1 || v.grant("c", 0).Got.Region != state.RegionRef(rs[0]) {
+		t.Fatalf("the released part is not realised anew: %v", rs)
+	}
+	if err := k.DestroyRegion(context.Background(), above); err != nil {
+		t.Fatal(err)
+	}
+	v.mustUnprepare(poolDriver, "c")
+	v.clean("unprepared")
+}
+
+// TestRecoverKeptReleasedInPart checks a KEPT claim whose two regions lie
+// below regions of other memdevs. A later start releases the grant whose
+// region has nothing above it any more and keeps the other grant. The next
+// start releases that grant too and removes the preparation.
+func TestRecoverKeptReleasedInPart(t *testing.T) {
+	const serialD = 0xd1
+	v := newEnv(t, fake.MemdevSpec{Serial: serialA}, fake.MemdevSpec{Serial: serialB},
+		fake.MemdevSpec{Serial: serialC, HostBridge: 24}, fake.MemdevSpec{Serial: serialD, HostBridge: 24})
+	first := poolReq("c", 0, serialA, state.ModeDax, state.KindPool)
+	second := poolReq("c", 1, serialC, state.ModeDax, state.KindPool)
+	if err := v.st.Commit(context.Background(), store.Durable, func(doc *store.Document) error {
+		doc.Preparations = append(doc.Preparations, state.Preparation{UID: "c", Driver: poolDriver, ClaimName: "ns/c",
+			State: state.PreparationPreparing, Results: []state.Result{grantResult("c", 0), grantResult("c", 1)}})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.e.PrepareGrants(context.Background(), []GrantRequest{first}); err != nil {
+		t.Fatal(err)
+	}
+	// The stop cuts the Prepare after the driver made the second
+	// region.
+	v.cutAfter(4)
+	if !v.cut(func() { _, _ = v.e.PrepareGrants(context.Background(), []GrantRequest{second}) }) {
+		t.Fatal("not cut")
+	}
+	k := v.f.Kernel()
+	var above []string
+	for _, mem := range []string{"mem1", "mem3"} {
+		d, _ := k.RootDecoder(mem, kernel.RegionRAM)
+		reg, err := k.CreateRegion(context.Background(), kernel.CreateRegionRequest{Memdev: mem, Decoder: d, Type: kernel.RegionRAM})
+		if err != nil {
+			t.Fatal(err)
+		}
+		above = append(above, reg)
+	}
+	both := []state.GrantRef{{Claim: "c"}, {Claim: "c", Result: 1}}
+	if out := v.restart(); !slices.Equal(out.Kept, both) || len(out.Released) > 0 {
+		t.Fatalf("recovered %+v", out)
+	}
+	for i, want := range []struct {
+		released []state.GrantRef
+		results  int
+	}{{both[1:], 1}, {both[:1], 0}} {
+		if err := k.DestroyRegion(context.Background(), above[1-i]); err != nil {
+			t.Fatal(err)
+		}
+		if out := v.restart(); !slices.Equal(out.Released, want.released) {
+			t.Fatalf("start %d: recovered %+v", i, out)
+		}
+		p := v.records().Preparation(poolDriver, "c")
+		if want.results == 0 && p != nil || want.results > 0 && (p == nil || p.State != state.PreparationKept || len(p.Results) != want.results) {
+			t.Fatalf("start %d: preparation %+v", i, p)
+		}
+	}
+	v.clean("released")
+}
+
+// TestRecoverCutPrepareBelow checks that the start keeps (KEPT) a cut pool
+// Prepare whose region lies below a region of another memdev. Its Unprepare
+// releases it.
+func TestRecoverCutPrepareBelow(t *testing.T) {
+	v := newEnv(t, fake.MemdevSpec{Serial: serialA}, fake.MemdevSpec{Serial: serialB})
+	v.cutAfter(4)
+	if !v.cut(func() { _ = v.prepare(poolDriver, "c", poolReq("c", 0, serialA, state.ModeDax, state.KindPool)) }) {
+		t.Fatal("not cut")
+	}
+	k := v.f.Kernel()
+	d, _ := k.RootDecoder("mem1", kernel.RegionRAM)
+	if _, err := k.CreateRegion(context.Background(), kernel.CreateRegionRequest{Memdev: "mem1", Decoder: d, Type: kernel.RegionRAM}); err != nil {
+		t.Fatal(err)
+	}
+	out := v.restart()
+	if !slices.Equal(out.Kept, []state.GrantRef{{Claim: "c"}}) {
+		t.Fatalf("recovered %+v", out)
+	}
+	if p := v.records().Preparation(poolDriver, "c"); p.State != state.PreparationKept {
+		t.Fatalf("preparation %s", p.State)
+	}
+	if g := v.grant("c", 0); g.State != state.GrantJournaled {
+		t.Fatalf("grant %s", g.State)
+	}
+	v.mustUnprepare(poolDriver, "c")
+	if r := v.records(); len(r.Grants)+len(r.Regions) > 0 {
+		t.Fatalf("records %+v", r)
+	}
+}
+
+// TestRecoverRealisedBelow checks a Prepare that a stop cut after its pool
+// grant was REALISED, below a newer region of another memdev. The recovery
+// keeps the grant and its region as they are (OWNED, set up) for a repeated
+// Prepare, which reuses them.
+func TestRecoverRealisedBelow(t *testing.T) {
+	v := newEnv(t, fake.MemdevSpec{Serial: serialA}, fake.MemdevSpec{Serial: serialB})
+	req := poolReq("c", 0, serialA, state.ModeDax, state.KindPool)
+	v.beforePrepared = func() { panic(fake.ErrCut) }
+	if !v.cut(func() { _ = v.prepare(poolDriver, "c", req) }) {
+		t.Fatal("not cut")
+	}
+	k := v.f.Kernel()
+	d, _ := k.RootDecoder("mem1", kernel.RegionRAM)
+	if _, err := k.CreateRegion(context.Background(), kernel.CreateRegionRequest{Memdev: "mem1", Decoder: d, Type: kernel.RegionRAM}); err != nil {
+		t.Fatal(err)
+	}
+	out := v.restart()
+	if !slices.Equal(out.Kept, []state.GrantRef{{Claim: "c"}}) {
+		t.Fatalf("recovered %+v", out)
+	}
+	g := v.grant("c", 0)
+	if reg := v.records().Region(g.Got.Region); g.State != state.GrantRealised || reg == nil || reg.State != state.RegionOwned || !reg.SetUp {
+		t.Fatalf("grant %s, region %+v", g.State, reg)
+	}
+	v.check("recovered")
+	v.mustPrepare(poolDriver, "c", req)
+	if reg := v.records().Region(v.grant("c", 0).Got.Region); reg.State != state.RegionOwned || !reg.SetUp {
+		t.Fatalf("prepared again: region %+v", reg)
+	}
+	v.mustUnprepare(poolDriver, "c")
+	if r := v.records(); len(r.Grants)+len(r.Regions) > 0 {
+		t.Fatalf("records %+v", r)
+	}
+}
+
+// TestRecoverRealisedBlockBelowBlockDeviceChanged checks a Prepare of mode
+// block that a stop cut after its pool grant was REALISED, below a newer
+// region of another memdev. The recovery keeps the grant for a repeated
+// Prepare. The repeated Prepare does not reuse the grant when the region's
+// block device is another device now, because the grant has no node mount that
+// could tell.
+func TestRecoverRealisedBlockBelowBlockDeviceChanged(t *testing.T) {
+	v := newEnv(t, fake.MemdevSpec{Serial: serialP, Pmem: gib}, fake.MemdevSpec{Serial: serialA})
+	req := poolReq("c", 0, serialP, state.ModeBlock, state.KindPoolPersistent)
+	v.beforePrepared = func() { panic(fake.ErrCut) }
+	if !v.cut(func() { _ = v.prepare(poolDriver, "c", req) }) {
+		t.Fatal("not cut")
+	}
+	k := v.f.Kernel()
+	d, _ := k.RootDecoder("mem1", kernel.RegionRAM)
+	if _, err := k.CreateRegion(context.Background(), kernel.CreateRegionRequest{Memdev: "mem1", Decoder: d, Type: kernel.RegionRAM}); err != nil {
+		t.Fatal(err)
+	}
+	if out := v.restart(); !slices.Equal(out.Kept, []state.GrantRef{{Claim: "c"}}) {
+		t.Fatalf("recovered %+v", out)
+	}
+	if g := v.grant("c", 0); g.State != state.GrantRealised || g.Got.BlockDevice == nil {
+		t.Fatalf("grant %+v", g)
+	}
+	dev := v.f.RenamePmem("region0", "pmem3", "259:9")
+	v.mustPrepare(poolDriver, "c", req)
+	if bd := v.grant("c", 0).Got.BlockDevice; bd == nil || bd.Name != dev || bd.Dev.Major != 259 || bd.Dev.Minor != 9 {
+		t.Fatalf("the Prepare again returned the block device %+v, not %s (259:9)", bd, dev)
+	}
+	v.check("prepared again")
+	v.mustUnprepare(poolDriver, "c")
+	if r := v.records(); len(r.Grants)+len(r.Regions) > 0 {
+		t.Fatalf("records %+v", r)
+	}
+}
+
+// TestRecoverRealisedOfPreparing checks a PREPARING claim with a REALISED
+// grant, cut before the claim was PREPARED. The start releases the claim. It
+// keeps a companion claim of mode numa.
+func TestRecoverRealisedOfPreparing(t *testing.T) {
+	v := newEnv(t, fake.MemdevSpec{Serial: serialA}, fake.MemdevSpec{Serial: serialC, HostBridge: 24})
+	if _, err := v.e.PrepareGrants(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	companion := poolReq("comp", 0, serialC, state.ModeNUMA, state.KindPool)
+	companion.Lend = &state.GrantLend{Lease: "0123abcd", Container: "c"}
+	for _, c := range []struct {
+		uid string
+		req GrantRequest
+	}{{"plain", poolReq("plain", 0, serialA, state.ModeNUMA, state.KindPool)}, {"comp", companion}} {
+		if err := v.st.Commit(context.Background(), store.Durable, func(doc *store.Document) error {
+			doc.Preparations = append(doc.Preparations, state.Preparation{UID: c.uid, Driver: poolDriver,
+				State: state.PreparationPreparing, Results: []state.Result{grantResult(c.uid, 0)}})
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := v.e.PrepareGrants(context.Background(), []GrantRequest{c.req}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out := v.restart()
+	if !slices.Equal(out.Released, []state.GrantRef{{Claim: "plain"}}) {
+		t.Fatalf("recovered %+v", out)
+	}
+	v.mustKeepCut("comp")
+	if g := v.grant("comp", 0); g.State != state.GrantRealised {
+		t.Fatalf("companion %s", g.State)
+	}
+	v.mustUnprepare(poolDriver, "comp")
+	v.mustUnprepare(poolDriver, "plain")
+	v.clean("unprepared")
+}
+
+// TestRecoverUnpreparing checks an UNPREPARING claim at the start. The start
+// does nothing and does not remount. The Unprepare retry finishes the release.
+func TestRecoverUnpreparing(t *testing.T) {
+	v := pmemEnv(t, "ext4")
+	v.mustPrepare(poolDriver, "w", fsGrant("w", false, ""))
+	v.cutAfter(1)
+	if !v.cut(func() { _ = v.unprepare(poolDriver, "w") }) {
+		t.Fatal("not cut")
+	}
+	direct := v.mount("w", 0).Path
+	if err := v.f.Kernel().Unmount(direct); err != nil {
+		t.Fatal(err)
+	}
+	if p := v.records().Preparation(poolDriver, "w"); p.State != state.PreparationUnpreparing {
+		t.Fatalf("preparation %s", p.State)
+	}
+	before := v.f.MountCalls("")
+	v.restart()
+	if after := v.f.MountCalls(""); len(after) != len(before) {
+		t.Fatalf("mount calls at the start %v", after[len(before):])
+	}
+	v.mustUnprepare(poolDriver, "w")
+	v.clean("unprepared")
+}
+
+// TestRecoverStale checks a claim that was prepared in another boot. The store
+// marks it PREPARED_STALE, and the start releases nothing. Its Unprepare
+// disables the pool memdev. A repeated Prepare of another claim prepares it
+// anew.
+func TestRecoverStale(t *testing.T) {
+	v := newEnv(t, fake.MemdevSpec{Serial: serialA}, fake.MemdevSpec{Serial: serialB})
+	v.mustPrepare(poolDriver, "a", poolReq("a", 0, serialA, state.ModeDax, state.KindPool))
+	v.mustPrepare(poolDriver, "b", poolReq("b", 0, serialB, state.ModeNUMA, state.KindPool))
+	v.f.Reboot()
+	before := v.f.Commands()
+	out := v.restart()
+	if len(out.Released)+len(out.Kept) > 0 || v.f.CommandsSince(before) != "" {
+		t.Fatalf("recovered %+v, commands %q", out, v.f.CommandsSince(before))
+	}
+	for _, uid := range []string{"a", "b"} {
+		if p := v.records().Preparation(poolDriver, uid); p.State != state.PreparationStale {
+			t.Fatalf("preparation %s %s", uid, p.State)
+		}
+	}
+	v.check("stale")
+	v.mustUnprepare(poolDriver, "a")
+	if !strings.Contains(v.f.CommandsSince(before), "disable-memdev mem0") {
+		t.Fatalf("commands %q", v.f.CommandsSince(before))
+	}
+	v.mustPrepare(poolDriver, "b", poolReq("b", 0, serialB, state.ModeNUMA, state.KindPool))
+	if g := v.grant("b", 0); g.State != state.GrantRealised || g.Got.Region == "" {
+		t.Fatalf("prepared anew %+v", g)
+	}
+	v.mustUnprepare(poolDriver, "b")
+	v.clean("unprepared")
+}
+
+// TestRecoverKept checks a local claim whose rollback finds a region of
+// another memdev above its region. The rollback keeps the region (KEPT). A
+// repeated Prepare reuses it, and an Unprepare destroys it.
+func TestRecoverKept(t *testing.T) {
+	v := newEnv(t, fake.MemdevSpec{Serial: serialL, Ram: gib}, fake.MemdevSpec{Serial: serialB})
+	v.f.After("cxl create-region", func() {
+		v.f.After("cxl create-region", func() {})
+		k := v.f.Kernel()
+		d, _ := k.RootDecoder("mem1", kernel.RegionRAM)
+		if _, err := k.CreateRegion(context.Background(), kernel.CreateRegionRequest{Memdev: "mem1", Decoder: d, Type: kernel.RegionRAM}); err != nil {
+			t.Error(err)
+		}
+	})
+	v.f.FailWrite("bus/dax/devices/dax0.0/size", syscall.EBUSY)
+	if err := v.prepare(localDriver, "k", localReq("k", 0, serialL, state.ModeDax, state.KindLocal, 256*mib)); err == nil {
+		t.Fatal("the Prepare succeeded")
+	}
+	if p := v.records().Preparation(localDriver, "k"); p == nil || p.State != state.PreparationKept {
+		t.Fatalf("preparation %+v", p)
+	}
+	if reg := v.records().Region("region0"); reg == nil || reg.State != state.RegionKept {
+		t.Fatalf("region %+v", reg)
+	}
+	v.mustPrepare(localDriver, "k", localReq("k", 0, serialL, state.ModeDax, state.KindLocal, 256*mib))
+	if g := v.grant("k", 0); g.Got.Region != "region0" {
+		t.Fatalf("grant %+v", g.Got)
+	}
+	v.mustUnprepare(localDriver, "k")
+	if reg := v.records().Region("region0"); reg != nil {
+		t.Fatalf("region %+v", reg)
+	}
+}
+
+// TestRecoverMemdevGone checks a memdev that is absent at the start. The start
+// keeps its records (GONE) for the kubelet's Unprepare, which deletes its
+// hollow region. The same holds for the records of a cut Prepare.
+func TestRecoverMemdevGone(t *testing.T) {
+	v := newEnv(t, fake.MemdevSpec{Serial: serialA}, fake.MemdevSpec{Serial: serialB})
+	v.mustPrepare(poolDriver, "c", poolReq("c", 0, serialA, state.ModeDax, state.KindPool))
+	v.f.CutAfter("cxl create-region")
+	if !v.cut(func() {
+		_ = v.prepare(poolDriver, "cut", poolReq("cut", 0, serialB, state.ModeDax, state.KindPool))
+	}) {
+		t.Fatal("not cut")
+	}
+	v.f.Unplug(serialA)
+	v.f.Unplug(serialB)
+	out := v.restart()
+	if !slices.Equal(out.Absent, []state.GrantRef{{Claim: "cut"}}) || len(out.Released) > 0 {
+		t.Fatalf("recovered %+v", out)
+	}
+	for _, serial := range []uint64{serialA, serialB} {
+		if m := v.records().Memdev(state.Serial(serial)); m == nil || m.State != state.MemdevGone || len(m.Grants) != 1 {
+			t.Fatalf("memdev %+v", m)
+		}
+	}
+	if p := v.records().Preparation(poolDriver, "cut"); p == nil || p.State != state.PreparationPreparing {
+		t.Fatalf("preparation %+v", p)
+	}
+	v.mustUnprepare(poolDriver, "c")
+	v.mustUnprepare(poolDriver, "cut")
+	v.clean("unprepared")
+}
+
+// TestRecoverMemdevBack checks that the records of a memdev that is back at a
+// later start become ACTIVE again.
+func TestRecoverMemdevBack(t *testing.T) {
+	v := newEnv(t, fake.MemdevSpec{Serial: serialA})
+	v.mustPrepare(poolDriver, "c", poolReq("c", 0, serialA, state.ModeDax, state.KindPool))
+	v.f.Unplug(serialA)
+	v.restart()
+	if m := v.records().Memdev(serialA); m.State != state.MemdevGone {
+		t.Fatalf("memdev %+v", m)
+	}
+	v.f.Plug(fake.MemdevSpec{Serial: serialA})
+	v.restart()
+	if m := v.records().Memdev(serialA); m.State != state.MemdevActive {
+		t.Fatalf("memdev %+v", m)
+	}
+	v.mustUnprepare(poolDriver, "c")
+}
+
+// TestRecoverHollowNoted checks a noted region that a cut cxl create-region
+// left hollow. The start makes it HOLLOW_OWNED and deletes it, because its
+// memory is offline.
+func TestRecoverHollowNoted(t *testing.T) {
+	v := newEnv(t, fake.MemdevSpec{Serial: serialA})
+	v.f.CutBefore("cxl create-region")
+	if !v.cut(func() { _ = v.prepare(poolDriver, "c", poolReq("c", 0, serialA, state.ModeDax, state.KindPool)) }) {
+		t.Fatal("not cut")
+	}
+	reg := v.records().Regions[0]
+	if reg.State != state.RegionNoted {
+		t.Fatalf("region %+v", reg)
+	}
+	if name := v.f.HollowRegion("decoder0.0", 256*mib); name != reg.NotedName {
+		t.Fatalf("hollow %s, noted %s", name, reg.NotedName)
+	}
+	v.restart()
+	finish(t, v, "recovered")
+	if strings.Contains(v.f.Commands(), "create-region") || !strings.Contains(v.f.Commands(), "delete_region") {
+		t.Fatalf("commands %s", v.f.Commands())
+	}
+}
+
+// TestRecoverBind checks that a start binds the lease bind of a realised
+// companion grant again when the bind is gone. It does not bind again when a
+// cut Unprepare of the claim stopped before it released the grants.
+func TestRecoverBind(t *testing.T) {
+	for _, unpreparing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("unpreparing=%v", unpreparing), func(t *testing.T) {
+			v := pmemEnv(t, "ext4")
+			req := fsGrant("c", true, "")
+			req.BindTarget = filepath.Join(v.dir, localDriver, "lease-fs", "lc1", "data")
+			v.mustPrepare(poolDriver, "c", req)
+			if unpreparing {
+				if err := v.st.Commit(context.Background(), store.Durable, func(doc *store.Document) error {
+					p := doc.Preparation(poolDriver, "c")
+					return fsm.Apply(&state.PreparationTable, &p.State, state.PreparationUnpreparing, state.TriggerUnprepare)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := v.f.Kernel().Unmount(req.BindTarget); err != nil {
+				t.Fatal(err)
+			}
+			v.restart()
+			if mi, _ := v.f.Kernel().Mounted(req.BindTarget); (mi != nil) == unpreparing {
+				t.Fatalf("bound again %v", mi != nil)
+			}
+			v.check("restarted")
+			v.mustUnprepare(poolDriver, "c")
+			v.clean("unprepared")
+		})
+	}
+}
+
+// TestRecoverForeignMount checks the case where something else is mounted at a
+// grant's node mount at the start. The mount becomes FOREIGN, and the driver
+// never uses or unmounts it. The grant becomes REALISED_UNRESTORED. The
+// release of the device waits for the mount to go.
+func TestRecoverForeignMount(t *testing.T) {
+	v := pmemEnv(t, "ext4")
+	v.mustPrepare(poolDriver, "r", fsGrant("r", true, state.AccessCached))
+	g, mnt := v.grant("r", 0), v.mount("r", 0).Path
+	k := v.f.Kernel()
+	if err := k.Unmount(mnt); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.FSMount(g.Got.BlockDevice.Name, mnt, "ext4", false, []string{"dax=never"}); err != nil {
+		t.Fatal(err)
+	}
+	out := v.restart()
+	if len(out.Unrestored) != 1 {
+		t.Fatalf("recovered %+v", out)
+	}
+	if m := v.records().Region(g.Got.Region).Mount(g.Got.Mount); m.State != state.MountForeign {
+		t.Fatalf("mount %+v", m)
+	}
+	if err := v.unprepare(poolDriver, "r"); err == nil || !strings.Contains(err.Error(), "is still in use") {
+		t.Fatalf("unprepare: %v", err)
+	}
+	if mi, _ := k.Mounted(mnt); mi == nil || mi.Source != g.Got.BlockDevice.Name {
+		t.Fatalf("the foreign mount was touched: %+v", mi)
+	}
+	if err := k.Unmount(mnt); err != nil {
+		t.Fatal(err)
+	}
+	v.mustUnprepare(poolDriver, "r")
+	v.clean("unprepared")
+}
+
+// TestRecoverRealisedKeptInOrder checks a local claim cut after its grant was
+// REALISED, with the preparation PREPARING, below a newer pool region. The
+// recovery releases the part and keeps the region in order for the claim
+// (RELEASING -> JOURNALED).
+func TestRecoverRealisedKeptInOrder(t *testing.T) {
+	v := newEnv(t, fake.MemdevSpec{Serial: serialL, Ram: gib}, fake.MemdevSpec{Serial: serialB})
+	if err := v.st.Commit(context.Background(), store.Durable, func(doc *store.Document) error {
+		doc.Preparations = append(doc.Preparations, state.Preparation{UID: "n", Driver: localDriver,
+			State: state.PreparationPreparing, Results: []state.Result{grantResult("n", 0)}})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.e.PrepareGrants(context.Background(), []GrantRequest{localReq("n", 0, serialL, state.ModeDax, state.KindLocal, 256*mib)}); err != nil {
+		t.Fatal(err)
+	}
+	v.mustPrepare(poolDriver, "p", poolReq("p", 0, serialB, state.ModeDax, state.KindPool))
+	out := v.restart()
+	if !slices.Equal(out.Kept, []state.GrantRef{{Claim: "n"}}) {
+		t.Fatalf("recovered %+v", out)
+	}
+	if g := v.grant("n", 0); g.State != state.GrantJournaled || g.Intent.Region == "" || g.Got.Dax != "" {
+		t.Fatalf("grant %+v", g)
+	}
+	if p := v.records().Preparation(localDriver, "n"); p.State != state.PreparationKept {
+		t.Fatalf("preparation %s", p.State)
+	}
+	finish(t, v, "finished")
+}
+
+// TestRecoverStaleCut checks that the start does not release a cut Prepare of
+// another boot (PREPARED_STALE), because nothing of that boot is left. Its
+// Unprepare releases by serial.
+func TestRecoverStaleCut(t *testing.T) {
+	v := newEnv(t, fake.MemdevSpec{Serial: serialA})
+	v.f.CutAfter("cxl create-region")
+	if !v.cut(func() { _ = v.prepare(poolDriver, "c", poolReq("c", 0, serialA, state.ModeDax, state.KindPool)) }) {
+		t.Fatal("not cut")
+	}
+	v.f.Reboot()
+	before := v.f.Commands()
+	v.restart()
+	if cmds := v.f.CommandsSince(before); cmds != "" {
+		t.Fatalf("commands at the start %q", cmds)
+	}
+	if p := v.records().Preparation(poolDriver, "c"); p.State != state.PreparationStale {
+		t.Fatalf("preparation %s", p.State)
+	}
+	finish(t, v, "finished")
+}
+
+// TestRecoverRebootAfterReleasedCut checks a prepared pool claim and a pool
+// claim whose cut Prepare the recovery released (PREPARING without its grant
+// record). Both are PREPARED_STALE after a reboot. The records satisfy the
+// invariants after the load and the recovery, after the Unprepare of the
+// prepared claim, and after the repeated Prepare of the cut claim.
+func TestRecoverRebootAfterReleasedCut(t *testing.T) {
+	v := newEnv(t, fake.MemdevSpec{Serial: serialA}, fake.MemdevSpec{Serial: serialB})
+	v.mustPrepare(poolDriver, "p", poolReq("p", 0, serialA, state.ModeNUMA, state.KindPool))
+	v.f.CutAfter("cxl create-region")
+	if !v.cut(func() { _ = v.prepare(poolDriver, "c", poolReq("c", 0, serialB, state.ModeNUMA, state.KindPool)) }) {
+		t.Fatal("not cut")
+	}
+	out := v.restart()
+	if len(out.Released) != 1 || v.records().Grant(state.GrantRef{Claim: "c"}) != nil {
+		t.Fatalf("recovered %+v, grant %+v", out, v.records().Grant(state.GrantRef{Claim: "c"}))
+	}
+	if p := v.records().Preparation(poolDriver, "c"); p == nil || p.State != state.PreparationPreparing {
+		t.Fatalf("preparation of the released cut %+v", p)
+	}
+	v.f.Reboot()
+	v.restart()
+	for _, uid := range []string{"p", "c"} {
+		if p := v.records().Preparation(poolDriver, uid); p == nil || p.State != state.PreparationStale {
+			t.Fatalf("preparation %s %+v", uid, p)
+		}
+	}
+	v.mustUnprepare(poolDriver, "p")
+	v.mustPrepare(poolDriver, "c", poolReq("c", 0, serialB, state.ModeNUMA, state.KindPool))
+	if g := v.grant("c", 0); g.State != state.GrantRealised || g.Got.Region == "" {
+		t.Fatalf("prepared anew %+v", g)
+	}
+	finish(t, v, "finished")
+}
+
+// TestRecoverRestoreBeforeRelease checks that the start restores the node
+// mounts before it releases the cut grants. The release of a cut claim on
+// another memdev then finds the prepared claim's node mount mounted again.
+func TestRecoverRestoreBeforeRelease(t *testing.T) {
+	v := pmemEnv(t, "ext4")
+	v.f.Plug(fake.MemdevSpec{Serial: serialA})
+	v.mustPrepare(poolDriver, "r", fsGrant("r", true, ""))
+	direct := v.mount("r", 0).Path
+	v.f.CutAfter("cxl create-region")
+	if !v.cut(func() { _ = v.prepare(poolDriver, "c", poolReq("c", 0, serialA, state.ModeDax, state.KindPool)) }) {
+		t.Fatal("not cut")
+	}
+	k := v.f.Kernel()
+	if err := k.Unmount(direct); err != nil {
+		t.Fatal(err)
+	}
+	released := false
+	v.f.Before("cxl destroy-region", func() {
+		released = true
+		if mi, _ := k.Mounted(direct); mi == nil {
+			t.Error("a cut grant released before the node mounts were restored")
+		}
+	})
+	v.restart()
+	if !released {
+		t.Fatal("the cut grant was not released")
+	}
+	finish(t, v, "finished")
+}
+
+// TestRecoverOtherSources checks that Recover leaves the records of a source
+// that the engine does not own as they are. An example is an adapter's local
+// claim that a stop cut in its Prepare, with its region recorded.
+func TestRecoverOtherSources(t *testing.T) {
+	v := newEnv(t, fake.MemdevSpec{Serial: serialA}, fake.MemdevSpec{Serial: serialL}, fake.MemdevSpec{Serial: serialP, Pmem: gib})
+	v.formatPmem("mem2", "ext4")
+	v.sources = []state.Source{state.SourcePool}
+	ref := state.GrantRef{Claim: "l"}
+	// The node mount directory of a local claim, which no Mount record
+	// lists, and a stale lease bind of a local memdev.
+	localMount := filepath.Join(v.dir, localDriver, "mounts", "11-direct")
+	staleBind := filepath.Join(v.dir, localDriver, "lease-fs", "lc9", "data")
+	for _, d := range []string{localMount, staleBind} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fsRef := state.GrantRef{Claim: "lfs"}
+	if err := v.st.Commit(context.Background(), store.Durable, func(doc *store.Document) error {
+		doc.Preparations = append(doc.Preparations, state.Preparation{UID: "l", Driver: localDriver,
+			State: state.PreparationPreparing, Results: []state.Result{grantResult("l", 0)}},
+			state.Preparation{UID: "lfs", Driver: localDriver,
+				State: state.PreparationPrepared, Results: []state.Result{grantResult("lfs", 0)}})
+		doc.Memdevs = append(doc.Memdevs, state.Memdev{Serial: serialL, Source: state.SourceLocal, State: state.MemdevActive,
+			Grants: []state.GrantRef{ref, fsRef}, Regions: []state.RegionRef{"region7"},
+			StaleBinds: []string{staleBind}})
+		doc.Grants = append(doc.Grants, state.Grant{Ref: ref, Serial: serialL, State: state.GrantJournaled,
+			Asked: state.Asked{Source: state.SourceLocal, Mode: state.ModeDax, Kind: state.KindLocal}},
+			state.Grant{Ref: fsRef, Serial: serialL, State: state.GrantRealised,
+				Asked: state.Asked{Source: state.SourceLocal, Mode: state.ModeFS, Kind: state.KindLocalPersistent}})
+		doc.Regions = append(doc.Regions, state.Region{Name: "region7", Mode: state.RegionRAM, Targets: []state.Serial{serialL},
+			Owner: state.OwnerOurs, State: state.RegionOwned})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	local := func() string {
+		doc := v.st.Snapshot()
+		var out []string
+		for _, m := range doc.Memdevs {
+			if m.Source == state.SourceLocal {
+				out = append(out, fmt.Sprintf("%+v", m))
+			}
+		}
+		for _, g := range doc.Grants {
+			if g.Asked.Source == state.SourceLocal {
+				out = append(out, fmt.Sprintf("%+v", g))
+			}
+		}
+		out = append(out, fmt.Sprintf("%+v %+v", doc.Region("region7"), doc.Preparation(localDriver, "l")))
+		return strings.Join(out, "\n")
+	}
+	before := local()
+	v.restart()
+	if after := local(); after != before {
+		t.Fatalf("the records of the local source changed:\n%s\n->\n%s", before, after)
+	}
+	err := v.e.ReleaseGrants(context.Background(), []state.GrantRef{ref}, ReleaseUnprepare)
+	if err == nil || !strings.Contains(err.Error(), "are not the engine's") {
+		t.Fatalf("release of another source: %v", err)
+	}
+	gen := v.st.Snapshot().Generation
+	_, err = v.e.PrepareGrants(context.Background(), []GrantRequest{localReq("l2", 0, serialL, state.ModeDax, state.KindLocal, 256*mib)})
+	if err == nil || !strings.Contains(err.Error(), "are not the engine's") || v.st.Snapshot().Generation != gen {
+		t.Fatalf("prepare of another source: %v (generation %d -> %d)", err, gen, v.st.Snapshot().Generation)
+	}
+	// A release of the pool retries only the stale lease binds of its own
+	// memdevs.
+	v.mustPrepare(poolDriver, "r", fsGrant("r", true, ""))
+	v.mustUnprepare(poolDriver, "r")
+	if after := local(); after != before {
+		t.Fatalf("the records of the local source changed:\n%s\n->\n%s", before, after)
+	}
+	for _, d := range []string{localMount, staleBind} {
+		if _, err := os.Stat(d); err != nil {
+			t.Errorf("a directory of the local source: %v", err)
+		}
+	}
+}
+
+// TestRecoverOwnDeviceOtherOptions checks the case where the device of a node
+// mount is mounted with other options at the start. The device is still the
+// grant's. The grant stays REALISED and the driver logs it. The grant's
+// release unmounts the device.
+func TestRecoverOwnDeviceOtherOptions(t *testing.T) {
+	v := pmemEnv(t, "ext4")
+	v.mustPrepare(poolDriver, "r", fsGrant("r", true, ""))
+	g, mnt := v.grant("r", 0), v.mount("r", 0).Path
+	k := v.f.Kernel()
+	if err := k.Unmount(mnt); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.FSMount(g.Got.BlockDevice.Name, mnt, "ext4", false, []string{"dax=never"}); err != nil {
+		t.Fatal(err)
+	}
+	logs := klogtest.Capture(t, 3)
+	if out := v.restart(); len(out.Unrestored) > 0 {
+		t.Fatalf("recovered %+v", out)
+	}
+	if out := logs(); !strings.Contains(out, "was mounted without DAX") {
+		t.Fatalf("not logged:\n%s", out)
+	}
+	if g := v.grant("r", 0); g.State != state.GrantRealised {
+		t.Fatalf("grant %s", g.State)
+	}
+	v.mustUnprepare(poolDriver, "r")
+	if mi, _ := k.Mounted(mnt); mi != nil {
+		t.Fatalf("still mounted: %+v", mi)
+	}
+	v.clean("unprepared")
+}
+
+// TestRecoverClaimLines checks that the start logs what it does with each
+// claim whose Prepare did not finish. It keeps a companion claim of mode numa
+// and logs a line for it.
+func TestRecoverClaimLines(t *testing.T) {
+	v := newEnv(t, fake.MemdevSpec{Serial: serialA}, fake.MemdevSpec{Serial: serialC, HostBridge: 24},
+		fake.MemdevSpec{Serial: serialP, Pmem: gib})
+	v.formatPmem("mem2", "ext4")
+	companion := poolReq("comp", 0, serialC, state.ModeNUMA, state.KindPool)
+	companion.Lend = &state.GrantLend{Lease: "0123abcd", Container: "c"}
+	target := filepath.Join(v.dir, localDriver, "lease-fs", "lc1", "data")
+	for _, c := range []struct {
+		uid string
+		req GrantRequest
+	}{
+		{"plain", poolReq("plain", 0, serialA, state.ModeNUMA, state.KindPool)},
+		{"comp", companion},
+		// The start releases a companion of mode fs, and its bind too.
+		{"fscomp", bindReq("fscomp", target)},
+	} {
+		if err := v.st.Commit(context.Background(), store.Durable, func(doc *store.Document) error {
+			doc.Preparations = append(doc.Preparations, state.Preparation{UID: c.uid, Driver: poolDriver, ClaimName: "ns/" + c.uid,
+				State: state.PreparationPreparing, Results: []state.Result{grantResult(c.uid, 0)}})
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := v.e.PrepareGrants(context.Background(), []GrantRequest{c.req}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if mi, _ := v.f.Kernel().Mounted(target); mi == nil {
+		t.Fatal("the lease bind is not mounted")
+	}
+	logs := klogtest.Capture(t, 3)
+	recovered := v.restart()
+	out := logs()
+	for _, want := range []string{
+		"claim ns/comp (comp) is a companion claim: its Unprepare releases its devices, its Prepare again reuses them",
+		"claim ns/plain (plain), whose Prepare did not finish: releasing devices 0xa1",
+		"claim ns/plain (plain): released, its Prepare again prepares its devices anew",
+		"claim ns/fscomp (fscomp), whose Prepare did not finish: releasing devices 0x91",
+		"claim ns/fscomp (fscomp): released, its Prepare again prepares its devices anew",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("no %q in\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "claim ns/fscomp (fscomp) is a companion claim") {
+		t.Errorf("the fs companion is kept:\n%s", out)
+	}
+	if !slices.Contains(recovered.Released, state.GrantRef{Claim: "fscomp"}) || v.records().Grant(state.GrantRef{Claim: "fscomp"}) != nil {
+		t.Errorf("the fs companion is not released: %+v", recovered)
+	}
+	if mi, _ := v.f.Kernel().Mounted(target); mi != nil {
+		t.Errorf("the lease bind of the released companion is mounted: %+v", mi)
+	}
+	v.mustUnprepare(poolDriver, "fscomp")
+	v.mustUnprepare(poolDriver, "comp")
+	v.mustUnprepare(poolDriver, "plain")
+	v.clean("unprepared")
+}
+
+// TestRecoverSweepsBindsBeforeNodeMounts checks that an engine that owns the
+// pool's records sweeps only the lease binds that no prepared claim lists and
+// whose node mount is in the pool's mounts directory. The start sweeps the
+// binds before the node mounts, so that the node mount still tells whose the
+// bind is.
+func TestRecoverSweepsBindsBeforeNodeMounts(t *testing.T) {
+	v := pmemEnv(t, "ext4")
+	v.sources = []state.Source{state.SourcePool}
+	k := v.f.Kernel()
+	node := filepath.Join(v.dir, poolDriver, "mounts", "a1-direct")
+	bind := filepath.Join(v.dir, localDriver, "lease-fs", "lc4", "data")
+	for _, dir := range []string{node, bind} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := k.FSMount(filepath.Join(v.e.devRoot(), "pmem6"), node, "ext4", true, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.Mount(node, bind, "", unix.MS_BIND, ""); err != nil {
+		t.Fatal(err)
+	}
+	v.restart()
+	for _, path := range []string{bind, node} {
+		if mi, _ := k.Mounted(path); mi != nil {
+			t.Errorf("%s is mounted: %+v", path, mi)
+		}
+	}
+}
+
+// TestRecoverUnownedBind checks that a lease bind whose node mount is gone
+// belongs to no memdev. The start unmounts it. If that fails, every release
+// tries again until the bind is gone.
+func TestRecoverUnownedBind(t *testing.T) {
+	v := pmemEnv(t, "ext4")
+	v.f.Plug(fake.MemdevSpec{Serial: serialA})
+	k := v.f.Kernel()
+	gone := filepath.Join(v.dir, "gone")
+	unowned := filepath.Join(v.dir, localDriver, "lease-fs", "lc3", "x")
+	for _, dir := range []string{gone, unowned} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := k.FSMount(filepath.Join(v.e.devRoot(), "pmem6"), gone, "ext4", true, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.Mount(gone, unowned, "", unix.MS_BIND, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.Unmount(gone); err != nil {
+		t.Fatal(err)
+	}
+	v.f.SetBusy(unowned, true)
+	logs := klogtest.Capture(t, 3)
+	v.restart()
+	wantLog(t, logs(), unowned+" belongs to no prepared claim, unmounting it",
+		"unmounting "+unowned+": device or resource busy; trying again at the next release")
+	if mi, _ := k.Mounted(unowned); mi == nil {
+		t.Fatal("the busy bind is gone")
+	}
+	// A release while the bind is busy keeps it. The next release
+	// unmounts it.
+	v.mustPrepare(poolDriver, "p", poolReq("p", 0, serialA, state.ModeDax, state.KindPool))
+	v.mustUnprepare(poolDriver, "p")
+	wantLog(t, logs(), "unmounting stale lease bind "+unowned+": device or resource busy")
+	if mi, _ := k.Mounted(unowned); mi == nil {
+		t.Fatal("the busy bind is gone")
+	}
+	v.f.SetBusy(unowned, false)
+	v.mustPrepare(poolDriver, "p", poolReq("p", 0, serialA, state.ModeDax, state.KindPool))
+	v.mustUnprepare(poolDriver, "p")
+	wantLog(t, logs(), "unbound stale lease bind "+unowned)
+	if mi, _ := k.Mounted(unowned); mi != nil {
+		t.Fatalf("the unowned bind is still mounted: %+v", mi)
+	}
+}
+
+// TestRecoverKeepsNodeMountOfBusyCompanion checks a start between the failed
+// Unprepare of a companion on its busy lease bind and its repeated Unprepare.
+// The start keeps the companion's node mount and bind.
+func TestRecoverKeepsNodeMountOfBusyCompanion(t *testing.T) {
+	v := pmemEnv(t, "erofs")
+	mnt, target := busyCompanionNextToReader(t, v)
+	v.mustUnprepare(poolDriver, "r")
+	v.restart()
+	v.mustBeMounted("after the start", mnt, target)
+	v.f.SetBusy(target, false)
+	v.mustUnprepare(poolDriver, "c")
+	v.mustNotBeMounted("after the Unprepare again of c", mnt, target)
+	v.clean("unprepared")
+}
+
+// TestRecoverCutPrepareOnForeignBelow checks a cut Prepare of a pool claim
+// whose memdev has another tool's region below a region of another memdev. The
+// Prepare made nothing to keep. The start releases its grant, the claim stays
+// PREPARING, and the start leaves the other tool's regions alone.
+func TestRecoverCutPrepareOnForeignBelow(t *testing.T) {
+	v := newEnv(t, fake.MemdevSpec{Serial: serialA}, fake.MemdevSpec{Serial: serialB})
+	below := rawRegion(t, v, "mem1")
+	above := rawRegion(t, v, "mem0")
+	v.cutAfter(1)
+	if !v.cut(func() { _ = v.prepare(poolDriver, "c", poolReq("c", 0, serialB, state.ModeDax, state.KindPool)) }) {
+		t.Fatal("not cut")
+	}
+	out := v.restart()
+	if len(out.Kept) > 0 || !slices.Equal(out.Released, []state.GrantRef{{Claim: "c"}}) {
+		t.Fatalf("recovered %+v", out)
+	}
+	wantPreparation(t, v, poolDriver, "c", state.PreparationPreparing)
+	if m := v.records().Memdev(serialB); m != nil {
+		t.Fatalf("memdev %+v", m)
+	}
+	for _, region := range []string{below, above} {
+		if _, err := v.f.Kernel().Region(region); err != nil {
+			t.Fatalf("%s: %v", region, err)
+		}
+	}
+	dropRaw(t, v, above)
+	dropRaw(t, v, below)
+	finish(t, v, "finished")
+}
+
+// TestRecoverPoolUnfinishedWriterKeepsMount checks that a start keeps the node
+// mount of a pool persistent device read-write. A writer of an Unprepare that
+// a stop cut still uses it, next to a reader of a claim that was prepared
+// after the stop.
+func TestRecoverPoolUnfinishedWriterKeepsMount(t *testing.T) {
+	v := pmemEnv(t, "ext4")
+	v.mustPrepare(poolDriver, "w", fsGrant("w", false, ""))
+	v.cutAfter(1)
+	if !v.cut(func() { _ = v.unprepare(poolDriver, "w") }) {
+		t.Fatal("not cut")
+	}
+	v.restart()
+	v.mustPrepare(poolDriver, "r", fsGrant("r", true, ""))
+	v.mustUnprepare(poolDriver, "r")
+	v.mustPrepare(poolDriver, "r", fsGrant("r", true, ""))
+	v.restart()
+	if g := v.grant("w", 0); g.State != state.GrantReleasing || !slices.Contains(v.mount("r", 0).Users, g.Ref) {
+		t.Fatalf("grant %+v, node mount %+v", g, v.mount("r", 0))
+	}
+	m := v.mount("r", 0)
+	if mi, err := v.f.Kernel().Mounted(m.Path); err != nil || mi == nil || mi.SuperReadOnly() || m.State != state.MountedRW {
+		t.Fatalf("node mount %+v, in the kernel %+v (%v)", m, mi, err)
+	}
+	v.mustUnprepare(poolDriver, "w")
+	v.mustUnprepare(poolDriver, "r")
+	v.clean("unprepared")
+}
+
+// TestRecoverKeptWithoutGrant checks an Unprepare of a KEPT claim that a
+// process stop cut after the driver released its grant. The start removes the
+// preparation, because nothing is kept any more.
+func TestRecoverKeptWithoutGrant(t *testing.T) {
+	v := newEnv(t, fake.MemdevSpec{Serial: serialL, Ram: gib}, fake.MemdevSpec{Serial: serialB})
+	v.f.After("cxl create-region", func() {
+		v.f.After("cxl create-region", func() {})
+		k := v.f.Kernel()
+		d, _ := k.RootDecoder("mem1", kernel.RegionRAM)
+		if _, err := k.CreateRegion(context.Background(), kernel.CreateRegionRequest{Memdev: "mem1", Decoder: d, Type: kernel.RegionRAM}); err != nil {
+			t.Error(err)
+		}
+	})
+	v.f.FailWrite("bus/dax/devices/dax0.0/size", syscall.EBUSY)
+	if err := v.prepare(localDriver, "k", localReq("k", 0, serialL, state.ModeDax, state.KindLocal, 256*mib)); err == nil {
+		t.Fatal("the Prepare succeeded")
+	}
+	if p := v.records().Preparation(localDriver, "k"); p == nil || p.State != state.PreparationKept {
+		t.Fatalf("preparation %+v", p)
+	}
+	v.e.afterCommit = func() {
+		if v.records().Grant(state.GrantRef{Claim: "k"}) == nil {
+			panic(fake.ErrCut)
+		}
+	}
+	if !v.cut(func() { _ = v.unprepare(localDriver, "k") }) {
+		t.Fatal("not cut")
+	}
+	v.restart()
+	if p := v.records().Preparation(localDriver, "k"); p != nil {
+		t.Fatalf("preparation %+v", p)
+	}
+	// The region above belongs to another tool.
+	if err := v.f.Kernel().DestroyRegion(context.Background(), "region1"); err != nil {
+		t.Fatal(err)
+	}
+	v.clean("unprepared")
+}
+
+// TestLocalRemoveDaxNodeDirs checks that the start removes the temporary
+// directories of the private dax device nodes that zeroing or a probe of a
+// stopped process left.
+func TestLocalRemoveDaxNodeDirs(t *testing.T) {
+	v := newEnv(t, fake.MemdevSpec{Serial: serialL, Ram: gib})
+	var dirs []string
+	for _, name := range []string{".cxl-dax-123", ".cxl-dax-4"} {
+		dir := filepath.Join(v.f.DevRoot(), name)
+		if err := os.MkdirAll(filepath.Join(dir, "dax0.0"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		dirs = append(dirs, dir)
+	}
+	other := filepath.Join(v.f.DevRoot(), "cxl-dax-kept")
+	if err := os.MkdirAll(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	logs := klogtest.Capture(t, 3)
+	v.restart()
+	out := logs()
+	for _, dir := range dirs {
+		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s is left: %v", dir, err)
+		}
+		wantLog(t, out, "engine: removed "+dir+", left by a zeroing or an address line probe that did not finish")
+	}
+	if _, err := os.Stat(other); err != nil {
+		t.Errorf("%s: %v", other, err)
+	}
+	// A probe that a stop cut in the middle leaves the region to the
+	// recovery.
+	v.configure(func(o *Options) { probeOptions(v, o) })
+	v.f.CutProbe()
+	if !v.cut(func() { _ = v.prepare(localDriver, "n", sliceReq("n", 0, state.ModeDax, 256*mib)) }) {
+		t.Fatal("not cut")
+	}
+	out2 := v.restart()
+	if !slices.Equal(out2.Released, []state.GrantRef{{Claim: "n"}}) {
+		t.Fatalf("recovered %+v", out2)
+	}
+	finish(t, v, "finished")
+}
+
+// TestRecoverBusyBindIsStale checks that the start records a busy lease bind
+// as stale, with the memdev of the node mount that it binds. The next release
+// unmounts it.
+func TestRecoverBusyBindIsStale(t *testing.T) {
+	v := pmemEnv(t, "ext4")
+	target := filepath.Join(v.dir, localDriver, "lease-fs", "lc1", "data")
+	v.mustPrepare(poolDriver, "c", bindReq("c", target))
+	v.mustPrepare(poolDriver, "r", fsGrant("r", true, ""))
+	// The companion's records are gone, because its Unprepare was cut after
+	// its bind's record. The bind is not listed.
+	if err := v.e.commit(context.Background(), func(r *state.Records) error {
+		r.Grant(state.GrantRef{Claim: "c"}).Got.Bind = nil
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	v.f.SetBusy(target, true)
+	v.restart()
+	if m := v.records().Memdev(serialP); len(m.StaleBinds) != 1 || m.StaleBinds[0] != target {
+		t.Fatalf("memdev %+v", m)
+	}
+	v.f.SetBusy(target, false)
+	v.mustUnprepare(poolDriver, "r")
+	if mi, _ := v.f.Kernel().Mounted(target); mi != nil {
+		t.Fatalf("the stale bind is mounted: %+v", mi)
+	}
+}
