@@ -79,3 +79,20 @@ func TestReaderOverflow(t *testing.T) {
 		t.Errorf("got flags %v, want %v", flags, wantFlags)
 	}
 }
+
+// Two readers of the uevents in one process coexist, because the kernel
+// assigns the port id of each socket.
+func TestTwoReaders(t *testing.T) {
+	first, err := NewReader()
+	if err != nil {
+		t.Fatalf("first reader: %v", err)
+	}
+	defer func() { _ = first.Close() }()
+	second, err := NewReader()
+	if err != nil {
+		t.Fatalf("second reader: %v", err)
+	}
+	if err := second.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
