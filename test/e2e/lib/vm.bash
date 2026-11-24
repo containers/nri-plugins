@@ -1296,6 +1296,7 @@ and the next run would trust them, so one is not started."
 
     # The cluster may have been built days ago, on a host rebooted since.
     wait-for-node-ready
+    wait-for-cluster-recovery
     wait-for-dns-ready
 }
 
@@ -2116,10 +2117,11 @@ EOF
 
     # A VM which has just booted from a box, or which was brought back up after
     # being packaged, has a cluster which is still starting up. Wait for it
-    # before letting the tests run. Both waits need vm-command, so they cannot
+    # before letting the tests run. The waits need vm-command, so they cannot
     # happen before the ssh config above is in place.
     if [ -n "$use_cached_box" ] || [ -n "$package_box" ]; then
         wait-for-node-ready
+        wait-for-cluster-recovery
         wait-for-dns-ready
     fi
 }
@@ -2209,7 +2211,8 @@ vm-reboot() { # script API
     # Usage: vm-reboot
     #
     # Reboots the virtual machine and waits that the ssh server starts
-    # responding again.
+    # responding again. The cluster is still recovering from the boot then,
+    # see vm-post-reboot-runtime-check.
 
     local _deadline=${deadline:-}
     local _vagrantdir=${1:-$OUTPUT_DIR}
@@ -2917,8 +2920,9 @@ vm-set-kernel-cmdline-reboot() { # script API
     # Usage: [timeout=SECS] vm-set-kernel-cmdline-reboot [CMDLINE]
     #
     # Set the kernel command line parameters of the VM to CMDLINE, none by
-    # default, reboot the VM, and wait until the node is ready again. Verify
-    # that CMDLINE took effect, and fail the test if it did not.
+    # default. Reboot the VM and wait until the cluster has recovered, see
+    # wait-for-cluster-recovery. Fail the test if CMDLINE did not take
+    # effect.
     #
     # timeout is the time to wait for the VM to reboot, 600 seconds by default.
     local cmdline="$1"
@@ -2936,6 +2940,7 @@ vm-set-kernel-cmdline-reboot() { # script API
     fi
     e2eish-mark machine cmdline="$cmdline"
     vm-restart-kubelet
+    wait-for-cluster-recovery
 }
 
 vm-kernel-pkgs-install() { # script API
@@ -3071,9 +3076,11 @@ vm-kernel-pkgs-uninstall() { # script API
 vm-post-reboot-runtime-check() { # script API
     # Usage: vm-post-reboot-runtime-check [image_type]
     #
-    # Check whether a reboot rendered some runtime image blobs unreadable
-    # and try to fix it. Optionally also reimport and tag a local image
-    # from a tarball for the given (balloons or topology-aware) image type.
+    # Wait until the cluster has recovered from a reboot, as
+    # wait-for-cluster-recovery does. Meanwhile fix the runtime if the reboot
+    # rendered some of its image blobs unreadable. After a fix, wait again.
+    # Then reimport and tag a local image from a tarball for the given
+    # (balloons or topology-aware) image type.
     #
     # The blob problem is known to be triggerable when the underlying fs
     # is BTRFS and the old or new running kernel was from Torvalds tree
@@ -3081,10 +3088,27 @@ vm-post-reboot-runtime-check() { # script API
 
     local image_type=$1
 
-    if ! $k8scri-check-unreadable-blobs; then
+    VM_BLOBS_FIXED=""
+    wait-for-cluster-recovery vm-fix-unreadable-blobs
+    # wait-for-cluster-recovery runs its hook only while the cluster is
+    # recovering, so check once more.
+    vm-fix-unreadable-blobs
+
+    if [ -z "$VM_BLOBS_FIXED" ]; then
         echo "no post-boot runtime blob read failures detected..."
         return 0
     fi
+
+    wait-for-cluster-recovery
+    $k8scri-reimport-image $image_type
+}
+
+vm-fix-unreadable-blobs() {
+    # Usage: vm-fix-unreadable-blobs
+    #
+    # If the runtime has logged since its start that it cannot read some
+    # image blobs, fix the runtime and set VM_BLOBS_FIXED to 1.
+    $k8scri-check-unreadable-blobs || return 0
 
     echo "post-boot runtime blob read failures detected... trying to fix them"
     vm-command "systemctl stop kubelet"
@@ -3098,10 +3122,7 @@ vm-post-reboot-runtime-check() { # script API
 
     vm-command "systemctl start $k8scri"
     vm-command "systemctl start kubelet"
-
-    wait-for-node-ready
-
-    $k8scri-reimport-image $image_type
+    VM_BLOBS_FIXED=1
 }
 
 wait-for-dns-ready() {
@@ -3121,6 +3142,98 @@ wait-for-dns-ready() {
     vm-command "kubectl -n kube-system wait deployments/coredns \
                     --for=condition=Available --timeout=${timeout}s" ||
         command-error "cluster DNS did not become available in ${timeout}s"
+}
+
+wait-for-cluster-recovery() { # script API
+    # Usage: wait-for-cluster-recovery [HOOK]
+    #
+    # Wait until the cluster has recovered from a boot of the VM. Wait at
+    # most $CLUSTER_READY_TIMEOUT seconds. If HOOK is given, run it each
+    # time the cluster is still recovering. vm-cluster-pending defines when
+    # the cluster has recovered.
+    local hook="$1"
+    local end=$(( $(date +%s) + CLUSTER_READY_TIMEOUT ))
+    local pending="" reported=""
+
+    while pending=$(vm-cluster-pending); [ -n "$pending" ]; do
+        if [ "$pending" != "$reported" ]; then
+            echo "waiting for the cluster: $pending"
+            reported="$pending"
+        fi
+        if [ "$(date +%s)" -ge "$end" ]; then
+            command-error "the cluster did not recover in ${CLUSTER_READY_TIMEOUT}s: $pending"
+        fi
+        [ -z "$hook" ] || $hook
+        sleep 2
+    done
+    echo "the cluster has recovered since the boot of $VM_HOSTNAME"
+}
+
+vm-cluster-pending() {
+    # Usage: vm-cluster-pending
+    #
+    # Print why the cluster has not recovered yet from the boot of the VM.
+    # Print nothing if it has recovered. The cluster has recovered when
+    # - the kubelet has reported the node since the boot, and it is Ready,
+    # - the control plane, kube-proxy, cluster DNS and cilium pods on the
+    #   node are Ready, and their containers are running, and
+    # - the controller manager and scheduler on the node, if any, hold their
+    #   leases, taken since they started.
+    local script output
+
+    script=$(cat <<'EOF'
+pending() { echo "$*"; exit 1; }
+# kubectl has a request timeout, because a stalled API server would block
+# the wait.
+kubectl() { command kubectl --request-timeout=10s "$@"; }
+
+info=$(kubectl get node "$node" -o jsonpath='{.status.nodeInfo.bootID} {.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null) ||
+    pending "cannot get node $node from the API server"
+[ "${info% *}" = "$(cat /proc/sys/kernel/random/boot_id)" ] ||
+    pending "the kubelet has not reported node $node since the boot"
+[ "${info#* }" = "True" ] ||
+    pending "node $node is not Ready"
+
+running=$(crictl ps -q --no-trunc 2>/dev/null) ||
+    pending "cannot list the running containers"
+running=" $(tr '\n' ' ' <<< "$running") "
+for sel in "tier=control-plane" "k8s-app in (kube-proxy,kube-dns,cilium)"; do
+    pods=$(kubectl get pods -n kube-system --field-selector "spec.nodeName=$node" -l "$sel" -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{.status.conditions[?(@.type=="Ready")].status}{"|"}{.status.containerStatuses[*].containerID}{"\n"}{end}' 2>/dev/null) ||
+        pending "cannot list the pods of $sel"
+    while IFS='|' read -r pod ready ids; do
+        [ -n "$pod" ] || continue
+        [ "$ready" = "True" ] ||
+            pending "pod $pod is not Ready"
+        for id in $ids; do
+            id=${id#*://}
+            [[ "$running" == *" $id "* ]] ||
+                pending "pod $pod: container ${id:0:13} is not running"
+        done
+    done <<< "$pods"
+done
+
+for c in kube-controller-manager kube-scheduler; do
+    started=$(kubectl get pod -n kube-system "$c-$node" --ignore-not-found -o jsonpath='{.status.containerStatuses[0].state.running.startedAt}' 2>/dev/null) ||
+        pending "cannot get pod $c-$node"
+    [ -n "$started" ] || continue
+    lease=$(kubectl get lease -n kube-system "$c" --ignore-not-found -o jsonpath='{.spec.holderIdentity} {.spec.acquireTime}' 2>/dev/null) ||
+        pending "cannot get the lease of $c"
+    [ -n "$lease" ] || continue
+    holder=${lease% *} acquired=${lease#* }
+    [ -n "$holder" ] ||
+        pending "nobody holds the lease of $c"
+    # A holder's name starts with the hostname of its host (os.Hostname),
+    # which is the FQDN on a real host. A holder with another hostname is on
+    # another node of the control plane, and that node leads.
+    [[ "$holder" == "$(cat /proc/sys/kernel/hostname)_"* ]] || continue
+    [ "$(date -d "$acquired" +%s)" -ge "$(date -d "$started" +%s)" ] ||
+        pending "$c has not taken its lease since it started"
+done
+EOF
+)
+    output=$(vm-command-q "node=$VM_HOSTNAME
+$script" 2>&1) && return 0
+    echo "${output:-no answer from $VM_HOSTNAME}" | tail -n 1
 }
 
 wait-for-node-ready() {
@@ -3149,8 +3262,8 @@ wait-for-node-ready() {
 containerd-check-unreadable-blobs() {
     # Return 0 if containerd has logged since its start that it cannot read
     # an image blob.
-    vm-command "journalctl -u containerd -I | grep blob | \
-                   grep -m 1 'operation not supported'"
+    vm-command-q "journalctl -u containerd -I | grep blob | \
+                     grep -m 1 'operation not supported'"
 }
 
 containerd-fix-unreadable-blobs() {
@@ -3221,7 +3334,8 @@ containerd-reimport-image() {
 }
 
 crio-check-unreadable-blobs() {
-    echo "TODO: implement unreadable blob check for CRI-O... assuming no errors for now"
+    # Return 1, as if CRI-O had logged no unreadable image blob.
+    # TODO: check the CRI-O log.
     return 1
 }
 
