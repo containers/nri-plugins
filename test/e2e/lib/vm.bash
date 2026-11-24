@@ -3147,9 +3147,10 @@ wait-for-node-ready() {
 }
 
 containerd-check-unreadable-blobs() {
-    vm-command "journalctl -u containerd -I | grep blob | grep 'operation not supported' | \
-                   head -1"
-    return $?
+    # Return 0 if containerd has logged since its start that it cannot read
+    # an image blob.
+    vm-command "journalctl -u containerd -I | grep blob | \
+                   grep -m 1 'operation not supported'"
 }
 
 containerd-fix-unreadable-blobs() {
@@ -3221,6 +3222,7 @@ containerd-reimport-image() {
 
 crio-check-unreadable-blobs() {
     echo "TODO: implement unreadable blob check for CRI-O... assuming no errors for now"
+    return 1
 }
 
 crio-fix-unreadable-blobs() {
