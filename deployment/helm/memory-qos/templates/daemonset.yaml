@@ -70,6 +70,11 @@ spec:
           - name: nrisockets
             mountPath: /var/run/nri
             readOnly: true
+          {{- range $i, $m := .Values.extraSecretMounts }}
+          - name: extra-secret-{{ $i }}
+            mountPath: {{ required "extraSecretMounts[].mountPath is required" $m.mountPath }}
+            readOnly: true
+          {{- end }}
       {{- if .Values.podPriorityClassNodeCritical }}
       priorityClassName: system-node-critical
       {{- end }}
@@ -81,6 +86,11 @@ spec:
         hostPath:
           path: /var/run/nri
           type: DirectoryOrCreate
+      {{- range $i, $m := .Values.extraSecretMounts }}
+      - name: extra-secret-{{ $i }}
+        secret:
+          secretName: {{ required "extraSecretMounts[].secret is required" $m.secret }}
+      {{- end }}
       {{- if .Values.nri.runtime.patchConfig }}
       - name: containerd-config
         hostPath:
