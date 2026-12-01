@@ -209,6 +209,41 @@ func (p *nriPlugin) unmapContainer(ctr cache.Container) {
 	}
 }
 
+// releaseUnstopped releases the resources of the given containers which still
+// hold an allocation, i.e. which are created or running. The runtime does not
+// always stop a container through NRI before it is gone: if it fails a creation
+// after we allocated, it sends neither StopContainer nor RemoveContainer for it,
+// only the pod's StopPodSandbox and RemovePodSandbox. Without this the allocation
+// would stay until the plugin restarts. It returns the containers it released.
+func (p *nriPlugin) releaseUnstopped(event string, ctrs ...cache.Container) []cache.Container {
+	m := p.resmgr
+	released := []cache.Container{}
+
+	for _, c := range ctrs {
+		switch c.GetState() {
+		case cache.ContainerStateCreated, cache.ContainerStateRunning:
+		default:
+			continue
+		}
+
+		nri.Infof("%s: releasing resources of %s (%s), it was never stopped",
+			event, c.PrettyName(), c.GetID())
+
+		p.unmapContainer(c)
+		if err := m.policy.ReleaseResources(c); err != nil {
+			nri.Errorf("%s: failed to release resources of %s: %v", event, c.PrettyName(), err)
+		}
+		c.UpdateState(cache.ContainerStateExited)
+		released = append(released, c)
+	}
+
+	if len(released) > 0 {
+		m.updateNodeResources()
+	}
+
+	return released
+}
+
 func (p *nriPlugin) Configure(ctx context.Context, cfg, runtime, version string) (stub.EventMask, error) {
 	event := Configure
 
@@ -405,6 +440,8 @@ func (p *nriPlugin) StopPodSandbox(ctx context.Context, podSandbox *api.PodSandb
 		return nil
 	}
 
+	p.releaseUnstopped(event, pod.GetContainers()...)
+
 	released := slices.Clone(pod.GetContainers())
 	m.agent.PurgePodResources(pod.GetNamespace(), pod.GetName())
 
@@ -449,6 +486,8 @@ func (p *nriPlugin) RemovePodSandbox(ctx context.Context, podSandbox *api.PodSan
 			podSandbox.GetNamespace(), podSandbox.GetName())
 		return nil
 	}
+
+	p.releaseUnstopped(event, pod.GetContainers()...)
 
 	released := slices.Clone(pod.GetContainers())
 	m.agent.PurgePodResources(pod.GetNamespace(), pod.GetName())
@@ -520,6 +559,11 @@ func (p *nriPlugin) CreateContainer(ctx context.Context, pod *api.PodSandbox, co
 	if err := p.runPostAllocateHooks(event, c); err != nil {
 		nri.Errorf("%s: failed to run post-allocate hooks for %s: %v",
 			event, container.GetName(), err)
+		if relErr := m.policy.ReleaseResources(c); relErr != nil {
+			nri.Warnf("%s: failed to release resources on error for %s: %v",
+				event, container.GetName(), relErr)
+		}
+		c.UpdateState(cache.ContainerStateStale)
 		relErr := p.runPostReleaseHooks(event, c)
 		if relErr != nil {
 			nri.Warnf("%s: failed to run post-release hooks on error for %s: %v",
@@ -699,6 +743,10 @@ func (p *nriPlugin) RemoveContainer(ctx context.Context, pod *api.PodSandbox, co
 	m := p.resmgr
 	m.Lock()
 	defer m.Unlock()
+
+	if c, ok := m.cache.LookupContainer(container.Id); ok {
+		p.releaseUnstopped(event, c)
+	}
 
 	m.cache.DeleteContainer(container.Id)
 	return nil
