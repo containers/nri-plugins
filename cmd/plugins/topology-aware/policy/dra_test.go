@@ -4038,6 +4038,13 @@ func TestClaimMemoryPolicies(t *testing.T) {
 			nil,
 		},
 		{
+			"CPU class of another request",
+			[]resourceapi.DeviceAllocationConfiguration{
+				draTestClaimConfig(own, `{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig","cpuClass":"powersave"}`, "c"),
+			},
+			nil,
+		},
+		{
 			"relative nodes are indices",
 			[]resourceapi.DeviceAllocationConfiguration{
 				draTestClaimConfig(own, `{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig",`+
@@ -4057,6 +4064,18 @@ func TestClaimMemoryPolicies(t *testing.T) {
 				t.Errorf("got memory policies %v, expected %v", got, tc.expect)
 			}
 		})
+	}
+}
+
+// Test that decodeClaimConfig reads the CPU class.
+func TestDecodeClaimConfig(t *testing.T) {
+	cfg, err := decodeClaimConfig([]byte(
+		`{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig","cpuClass":"powersave"}`))
+	if err != nil {
+		t.Fatalf("failed to decode claim config: %v", err)
+	}
+	if cfg.CPUClass != "powersave" {
+		t.Errorf("got CPU class %q, expected %q", cfg.CPUClass, "powersave")
 	}
 }
 
@@ -4089,8 +4108,13 @@ func TestClaimConfigRefused(t *testing.T) {
 		},
 		{
 			"unknown field",
-			draTestClaimConfig(own, `{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig","cpuClass":"hp"}`),
-			`unknown field "cpuClass"`,
+			draTestClaimConfig(own, `{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig","irqAffinity":"none"}`),
+			`unknown field "irqAffinity"`,
+		},
+		{
+			"CPU class",
+			draTestClaimConfig(own, `{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig","cpuClass":"powersave"}`),
+			"cpuClass is not implemented",
 		},
 		{
 			"not JSON",
