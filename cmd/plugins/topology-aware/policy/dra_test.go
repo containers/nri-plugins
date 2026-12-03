@@ -4038,6 +4038,13 @@ func TestClaimMemoryPolicies(t *testing.T) {
 			nil,
 		},
 		{
+			"CPU class of another request",
+			[]resourceapi.DeviceAllocationConfiguration{
+				draTestClaimConfig(own, `{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig","cpuClass":"powersave"}`, "c"),
+			},
+			nil,
+		},
+		{
 			"relative nodes are indices",
 			[]resourceapi.DeviceAllocationConfiguration{
 				draTestClaimConfig(own, `{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig",`+
@@ -4089,8 +4096,13 @@ func TestClaimConfigRefused(t *testing.T) {
 		},
 		{
 			"unknown field",
-			draTestClaimConfig(own, `{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig","cpuClass":"hp"}`),
-			`unknown field "cpuClass"`,
+			draTestClaimConfig(own, `{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig","irqAffinity":"none"}`),
+			`unknown field "irqAffinity"`,
+		},
+		{
+			"CPU class",
+			draTestClaimConfig(own, `{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig","cpuClass":"powersave"}`),
+			"cpuClass is not implemented",
 		},
 		{
 			"not JSON",
