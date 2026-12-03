@@ -546,8 +546,12 @@ func (p *policy) AllocateClaim(
 	if err != nil {
 		return nil, fmt.Errorf("claim %s: %w", uid, err)
 	}
-	mpols, err := p.claimMemoryPolicies(results, dra.ClaimConfigs(claim, draDriverName))
+	configs := dra.ClaimConfigs(claim, draDriverName)
+	mpols, err := p.claimMemoryPolicies(results, configs)
 	if err != nil {
+		return nil, fmt.Errorf("claim %s: %w", uid, err)
+	}
+	if _, err := claimCPUClasses(results, configs); err != nil {
 		return nil, fmt.Errorf("claim %s: %w", uid, err)
 	}
 
@@ -811,6 +815,28 @@ func (p *policy) claimMemoryPolicies(results []resourceapi.DeviceRequestAllocati
 		}
 	}
 	return mpols, nil
+}
+
+// claimCPUClasses returns the CPU class of each claim result. The policy does
+// not apply CPU classes yet. So a config that sets a class for a result is an
+// error.
+func claimCPUClasses(results []resourceapi.DeviceRequestAllocationResult,
+	configs []resourceapi.DeviceAllocationConfiguration) ([]string, error) {
+	for i, config := range configs {
+		cfg, err := decodeClaimConfig(config.Opaque.Parameters.Raw)
+		if err != nil {
+			return nil, fmt.Errorf("config %d: %w", i, err)
+		}
+		if cfg.CPUClass == "" {
+			continue
+		}
+		for _, r := range results {
+			if configApplies(config.Requests, r.Request) {
+				return nil, fmt.Errorf("config %d: cpuClass is not implemented", i)
+			}
+		}
+	}
+	return nil, nil
 }
 
 // sameMemoryPolicy tells whether two memory policies are the same. Two nil

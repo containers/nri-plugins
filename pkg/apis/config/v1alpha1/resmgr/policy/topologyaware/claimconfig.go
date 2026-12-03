@@ -31,6 +31,10 @@ type TopologyAwareClaimConfig struct {
 	// MemoryPolicy is the memory policy of the containers using the claim.
 	// +optional
 	MemoryPolicy *ClaimMemoryPolicy `json:"memoryPolicy,omitempty"`
+	// CPUClass is the CPU class for the claim's CPUs. It names an entry in
+	// the policy's cpuClasses.
+	// +optional
+	CPUClass string `json:"cpuClass,omitempty"`
 }
 
 // ClaimMemoryPolicy is the memory policy of a claim. It is the same as
