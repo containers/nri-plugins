@@ -103,6 +103,11 @@ initContainerImage:
   #tag: unstable
   pullPolicy: Always
 
+# Secrets to mount read-only into the plugin container.
+extraSecretMounts: []
+#  - secret: my-secret
+#    mountPath: /etc/my-secret
+
 tolerations: []
 #
 # Example:

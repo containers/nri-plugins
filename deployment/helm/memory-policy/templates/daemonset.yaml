@@ -70,6 +70,11 @@ spec:
           - name: nrisockets
             mountPath: /var/run/nri
             readOnly: true
+          {{- range $i, $m := .Values.extraSecretMounts }}
+          - name: extra-secret-{{ $i }}
+            mountPath: {{ required "extraSecretMounts[].mountPath is required" $m.mountPath }}
+            readOnly: true
+          {{- end }}
           - name: mpolset-vol
             mountPath: /mnt/nri-memory-policy-mpolset
       {{- if .Values.podPriorityClassNodeCritical }}
@@ -83,6 +88,11 @@ spec:
         hostPath:
           path: /var/run/nri
           type: DirectoryOrCreate
+      {{- range $i, $m := .Values.extraSecretMounts }}
+      - name: extra-secret-{{ $i }}
+        secret:
+          secretName: {{ required "extraSecretMounts[].secret is required" $m.secret }}
+      {{- end }}
       - name: mpolset-vol
         hostPath:
           path: /mnt/nri-memory-policy-mpolset
