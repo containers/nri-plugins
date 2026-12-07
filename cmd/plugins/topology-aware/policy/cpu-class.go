@@ -17,6 +17,9 @@ package topologyaware
 import (
 	"fmt"
 
+	resourceapi "k8s.io/api/resource/v1"
+
+	cfgapi "github.com/containers/nri-plugins/pkg/apis/config/v1alpha1/resmgr/policy/topologyaware"
 	"github.com/containers/nri-plugins/pkg/resmgr/cache"
 	"github.com/containers/nri-plugins/pkg/utils/cpuset"
 )
@@ -24,6 +27,17 @@ import (
 func (p *policy) validateCpuClasses() error {
 	// currently cfgapi.Config.Validate() does enough validation for us.
 	return nil
+}
+
+// claimMayUseClass tells whether a DRA claim may use the CPU class. A claim
+// may not use HP cores, because the policy does not count the HP cores that
+// claims take. It may not use settings that act on a whole package or die.
+// The API server refuses a cpuClasses value longer than 64 bytes. The Helm
+// chart's deviceclass.yaml has the same test. Change both together.
+func claimMayUseClass(cc *cfgapi.CPUClass) bool {
+	return cc.PctPriority != "high" && cc.SstClosID == nil &&
+		cc.UncoreMinFreq == 0 && cc.UncoreMaxFreq == 0 && cc.TurboPriority == 0 &&
+		len(cc.Name) <= resourceapi.DeviceAttributeMaxValueLength
 }
 
 func (p *policy) setReservedPoolCpuClass() {

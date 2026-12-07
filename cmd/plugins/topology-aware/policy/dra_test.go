@@ -29,7 +29,9 @@ import (
 
 	nri "github.com/containerd/nri/pkg/api"
 	cfgapi "github.com/containers/nri-plugins/pkg/apis/config/v1alpha1/resmgr/policy/topologyaware"
+	logger "github.com/containers/nri-plugins/pkg/log"
 	"github.com/containers/nri-plugins/pkg/resmgr/cache"
+	"github.com/containers/nri-plugins/pkg/resmgr/cpuclass"
 	libmem "github.com/containers/nri-plugins/pkg/resmgr/lib/memory"
 	policyapi "github.com/containers/nri-plugins/pkg/resmgr/policy"
 	system "github.com/containers/nri-plugins/pkg/sysfs"
@@ -1588,6 +1590,209 @@ func TestDRAPCIeRoots(t *testing.T) {
 	}
 	if got := published(); !reflect.DeepEqual(got, expected) {
 		t.Errorf("published PCIe roots %v with CPUs of socket 0 only, expected %v", got, expected)
+	}
+}
+
+// Test which CPU classes a claim may use.
+func TestClaimMayUseClass(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		class    cfgapi.CPUClass
+		expected bool
+	}{
+		{"frequencies", cfgapi.CPUClass{MinFreq: 800000, MaxFreq: 2000000, FreqGovernor: "powersave"}, true},
+		{"LP cores", cfgapi.CPUClass{PctPriority: "low"}, true},
+		{"HP cores", cfgapi.CPUClass{PctPriority: "high"}, false},
+		{"SST CLOS", cfgapi.CPUClass{SstClosID: ptr.To(0)}, false},
+		{"uncore minimum", cfgapi.CPUClass{UncoreMinFreq: 1200000}, false},
+		{"uncore maximum", cfgapi.CPUClass{UncoreMaxFreq: 2400000}, false},
+		{"turbo priority", cfgapi.CPUClass{TurboPriority: 1}, false},
+		{"64-byte name", cfgapi.CPUClass{Name: strings.Repeat("a", 64)}, true},
+		{"65-byte name", cfgapi.CPUClass{Name: strings.Repeat("a", 65)}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := claimMayUseClass(&tc.class); got != tc.expected {
+				t.Errorf("claim may use class: got %v, expected %v", got, tc.expected)
+			}
+		})
+	}
+}
+
+// draTestAddClasses adds five CPU classes to cfg. A claim may use shared,
+// powersave and performance. It may not use hp and turbo. The shared pool gets
+// shared.
+func draTestAddClasses(cfg *cfgapi.Config, defaultClass string) {
+	cfg.CPUClasses = []*cfgapi.CPUClass{
+		{Name: "shared", MinFreq: 1000000},
+		{Name: "powersave", MinFreq: 800000},
+		{Name: "performance", MinFreq: 2000000},
+		{Name: "hp", PctPriority: "high"},
+		{Name: "turbo", TurboPriority: 1},
+	}
+	cfg.SharedPoolCpuClass = "shared"
+	cfg.DefaultExclusiveCpuClass = defaultClass
+}
+
+// draTestClassLog makes the class handler run dry until the test ends. It
+// returns the builder that gets the log.
+func draTestClassLog(t *testing.T) *strings.Builder {
+	t.Helper()
+	out := &strings.Builder{}
+	oldOut := logger.SetOutput(out)
+	dry := cpuclass.SetDryRun(true)
+	t.Cleanup(func() {
+		cpuclass.SetDryRun(dry)
+		logger.SetOutput(oldOut)
+	})
+	return out
+}
+
+// Test that the CPU devices list the CPU classes a claim may use, and only
+// when the API server accepts list attributes.
+func TestDRACPUClasses(t *testing.T) {
+	const warning = "claims through a CPU class DeviceClass cannot be scheduled"
+	out := draTestClassLog(t)
+	sys := testServerSystem(t)
+	cfg := draTestConfig("", "cpuset:0,1")
+	draTestAddClasses(cfg, "")
+	p, owner := draTestPolicy(t, sys, cfg)
+
+	published := func() map[string][]string {
+		classes := map[string][]string{}
+		for _, d := range owner.devices {
+			if attr, ok := d.Attributes[draAttrCPUClasses]; ok {
+				classes[d.Name] = attr.StringValues
+			}
+		}
+		return classes
+	}
+	cpuDevices := func(classes ...string) map[string][]string {
+		expected := map[string][]string{}
+		for _, d := range draDevicesWith(owner.devices, draCapacityCPU) {
+			expected[d.Name] = classes
+		}
+		if len(expected) == 0 {
+			t.Fatalf("no CPU devices published")
+		}
+		return expected
+	}
+
+	if got := published(); len(got) != 0 {
+		t.Errorf("published CPU classes %v without list attribute support", got)
+	}
+	if !strings.Contains(out.String(), warning) {
+		t.Errorf("no warning that claims for CPU classes cannot be scheduled")
+	}
+	if _, err := p.AllocateClaim(draTestClaim("a"), []resourceapi.DeviceRequestAllocationResult{
+		draTestResult(0, "2"),
+	}); err != nil {
+		t.Errorf("failed to allocate claim without a CPU class: %v", err)
+	}
+
+	owner.listAttributesSupported = true
+	out.Reset()
+	if err := p.Reconfigure(cfg); err != nil {
+		t.Fatalf("failed to reconfigure policy: %v", err)
+	}
+	// The hp and turbo classes are left out.
+	if got, expected := published(), cpuDevices("performance", "powersave", "shared"); !reflect.DeepEqual(got, expected) {
+		t.Errorf("published CPU classes %v, expected %v", got, expected)
+	}
+	if strings.Contains(out.String(), warning) {
+		t.Errorf("warning that claims for CPU classes cannot be scheduled with list attribute support")
+	}
+
+	// A new class is listed.
+	cfg = cfg.DeepCopy()
+	cfg.CPUClasses = append(cfg.CPUClasses, &cfgapi.CPUClass{Name: "eco", MinFreq: 900000})
+	if err := p.Reconfigure(cfg); err != nil {
+		t.Fatalf("failed to reconfigure policy: %v", err)
+	}
+	if got, expected := published(), cpuDevices("eco", "performance", "powersave", "shared"); !reflect.DeepEqual(got, expected) {
+		t.Errorf("published CPU classes %v after adding eco, expected %v", got, expected)
+	}
+
+	// Without a class a claim may use, no device lists classes.
+	cfg = cfg.DeepCopy()
+	cfg.CPUClasses = slices.DeleteFunc(cfg.CPUClasses, claimMayUseClass)
+	cfg.SharedPoolCpuClass = ""
+	if err := p.Reconfigure(cfg); err != nil {
+		t.Fatalf("failed to reconfigure policy: %v", err)
+	}
+	if got := published(); len(got) != 0 {
+		t.Errorf("published CPU classes %v without a class a claim may use", got)
+	}
+
+	if err := p.Reconfigure(draTestConfig("", "cpuset:0,1")); err != nil {
+		t.Fatalf("failed to reconfigure policy: %v", err)
+	}
+	if got := published(); len(got) != 0 {
+		t.Errorf("published CPU classes %v without CPU classes", got)
+	}
+}
+
+// Test that the policy refuses CPU classes that would give a CPU device more
+// attribute values than the API server accepts.
+func TestDRAValueLimit(t *testing.T) {
+	const tooMany = "CPU device cpudevmachine would have 49 attribute values"
+	draTestClassLog(t)
+	roots := map[idset.ID][]string{}
+	for pkg := range 2 {
+		for i := range 10 {
+			roots[idset.ID(pkg)] = append(roots[idset.ID(pkg)], fmt.Sprintf("pci%04x:00", pkg*10+i))
+		}
+	}
+	sys := &pcieSystem{System: testServerSystem(t), roots: roots}
+	// The machine device has level, smtEnabled, numCPUs and 20 PCIe roots.
+	// So 25 classes give it the 48 values that the API server accepts.
+	withClasses := func(n int) *cfgapi.Config {
+		cfg := draTestConfig("", "cpuset:0,1")
+		for i := range n {
+			cfg.CPUClasses = append(cfg.CPUClasses, &cfgapi.CPUClass{Name: fmt.Sprintf("c%02d", i), MinFreq: 800000})
+		}
+		return cfg
+	}
+	setup := func(owner *draTestOwner, cfg *cfgapi.Config) (*policy, error) {
+		p := New().(*policy)
+		return p, p.Setup(&policyapi.BackendOptions{Cache: &mockCache{}, System: sys, Owner: owner, Config: cfg})
+	}
+	machine := func(owner *draTestOwner) resourceapi.Device {
+		for _, d := range owner.devices {
+			if d.Name == draMachineDevice {
+				return d
+			}
+		}
+		t.Fatalf("no machine device published")
+		return resourceapi.Device{}
+	}
+
+	// Without list attributes, the devices have no roots and no classes.
+	if _, err := setup(&draTestOwner{}, withClasses(60)); err != nil {
+		t.Errorf("failed to set up policy with 60 classes without list attributes: %v", err)
+	}
+
+	owner := &draTestOwner{listAttributesSupported: true}
+	if _, err := setup(owner, withClasses(26)); err == nil || !strings.Contains(err.Error(), tooMany) {
+		t.Errorf("got error %v with 26 classes, expected one with %q", err, tooMany)
+	}
+
+	p, err := setup(owner, withClasses(25))
+	if err != nil {
+		t.Fatalf("failed to set up policy with 25 classes: %v", err)
+	}
+	if err := p.Start(); err != nil {
+		t.Fatalf("failed to start policy: %v", err)
+	}
+	if n := draValueCount(machine(owner).Attributes); n != resourceapi.ResourceSliceMaxAttributeValuesPerDevice {
+		t.Errorf("machine device has %d attribute values, expected %d", n, resourceapi.ResourceSliceMaxAttributeValuesPerDevice)
+	}
+
+	// A refused reconfiguration keeps the old classes.
+	if err := p.Reconfigure(withClasses(26)); err == nil || !strings.Contains(err.Error(), tooMany) {
+		t.Errorf("got error %v reconfiguring 26 classes, expected one with %q", err, tooMany)
+	}
+	if got := len(machine(owner).Attributes[draAttrCPUClasses].StringValues); got != 25 {
+		t.Errorf("machine device lists %d classes after a refused reconfiguration, expected 25", got)
 	}
 }
 
