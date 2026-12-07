@@ -29,6 +29,7 @@ import (
 
 	nri "github.com/containerd/nri/pkg/api"
 	cfgapi "github.com/containers/nri-plugins/pkg/apis/config/v1alpha1/resmgr/policy/topologyaware"
+	logger "github.com/containers/nri-plugins/pkg/log"
 	"github.com/containers/nri-plugins/pkg/resmgr/cache"
 	libmem "github.com/containers/nri-plugins/pkg/resmgr/lib/memory"
 	policyapi "github.com/containers/nri-plugins/pkg/resmgr/policy"
@@ -1588,6 +1589,123 @@ func TestDRAPCIeRoots(t *testing.T) {
 	}
 	if got := published(); !reflect.DeepEqual(got, expected) {
 		t.Errorf("published PCIe roots %v with CPUs of socket 0 only, expected %v", got, expected)
+	}
+}
+
+// Test which CPU classes a claim may use.
+func TestClaimMayUseClass(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		class    cfgapi.CPUClass
+		expected bool
+	}{
+		{"frequencies", cfgapi.CPUClass{MinFreq: 800000, MaxFreq: 2000000, FreqGovernor: "powersave"}, true},
+		{"LP cores", cfgapi.CPUClass{PctPriority: "low"}, true},
+		{"HP cores", cfgapi.CPUClass{PctPriority: "high"}, false},
+		{"SST CLOS", cfgapi.CPUClass{SstClosID: ptr.To(0)}, false},
+		{"uncore minimum", cfgapi.CPUClass{UncoreMinFreq: 1200000}, false},
+		{"uncore maximum", cfgapi.CPUClass{UncoreMaxFreq: 2400000}, false},
+		{"turbo priority", cfgapi.CPUClass{TurboPriority: 1}, false},
+		{"64-byte name", cfgapi.CPUClass{Name: strings.Repeat("a", 64)}, true},
+		{"65-byte name", cfgapi.CPUClass{Name: strings.Repeat("a", 65)}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := claimMayUseClass(&tc.class); got != tc.expected {
+				t.Errorf("claim may use class: got %v, expected %v", got, tc.expected)
+			}
+		})
+	}
+}
+
+// draTestClassConfig is a configuration with the given CPU classes. Each
+// class has frequency settings only, unless turbo has it.
+func draTestClassConfig(turbo string, names ...string) *cfgapi.Config {
+	cfg := draTestConfig("", "cpuset:0,1")
+	for _, name := range names {
+		cc := &cfgapi.CPUClass{Name: name, MinFreq: 800000, MaxFreq: 2000000}
+		if name == turbo {
+			cc.TurboPriority = 1
+		}
+		cfg.CPUClasses = append(cfg.CPUClasses, cc)
+	}
+	return cfg
+}
+
+// Test that the CPU devices list the CPU classes a claim may use, and only
+// when the API server accepts list attributes.
+func TestDRACPUClasses(t *testing.T) {
+	var out strings.Builder
+	defer logger.SetOutput(logger.SetOutput(&out))
+
+	const warning = "claims for CPU classes cannot be scheduled"
+	sys := testServerSystem(t)
+	p, owner := draTestPolicy(t, sys, draTestClassConfig("", "powersave", "performance"))
+
+	published := func() map[string][]string {
+		classes := map[string][]string{}
+		for _, d := range owner.devices {
+			if attr, ok := d.Attributes[draAttrCPUClasses]; ok {
+				classes[d.Name] = attr.StringValues
+			}
+		}
+		return classes
+	}
+	cpuDevices := func(classes ...string) map[string][]string {
+		expected := map[string][]string{}
+		for _, d := range draDevicesWith(owner.devices, draCapacityCPU) {
+			expected[d.Name] = classes
+		}
+		if len(expected) == 0 {
+			t.Fatalf("no CPU devices published")
+		}
+		return expected
+	}
+
+	if got := published(); len(got) != 0 {
+		t.Errorf("published CPU classes %v without list attribute support", got)
+	}
+	if !strings.Contains(out.String(), warning) {
+		t.Errorf("no warning that claims for CPU classes cannot be scheduled")
+	}
+	if _, err := p.AllocateClaim(draTestClaim("a"), []resourceapi.DeviceRequestAllocationResult{
+		draTestResult(0, "2"),
+	}); err != nil {
+		t.Errorf("failed to allocate claim without a CPU class: %v", err)
+	}
+
+	owner.listAttributesSupported = true
+	out.Reset()
+	if err := p.Reconfigure(draTestClassConfig("", "powersave", "performance")); err != nil {
+		t.Fatalf("failed to reconfigure policy: %v", err)
+	}
+	if got, expected := published(), cpuDevices("performance", "powersave"); !reflect.DeepEqual(got, expected) {
+		t.Errorf("published CPU classes %v, expected %v", got, expected)
+	}
+	if strings.Contains(out.String(), warning) {
+		t.Errorf("warning that claims for CPU classes cannot be scheduled with list attribute support")
+	}
+
+	// The turbo class is left out. A new class is listed.
+	if err := p.Reconfigure(draTestClassConfig("turbo", "powersave", "performance", "turbo", "eco")); err != nil {
+		t.Fatalf("failed to reconfigure policy: %v", err)
+	}
+	if got, expected := published(), cpuDevices("eco", "performance", "powersave"); !reflect.DeepEqual(got, expected) {
+		t.Errorf("published CPU classes %v after adding eco, expected %v", got, expected)
+	}
+
+	// Without a class a claim may use, no device lists classes.
+	if err := p.Reconfigure(draTestClassConfig("turbo", "turbo")); err != nil {
+		t.Fatalf("failed to reconfigure policy: %v", err)
+	}
+	if got := published(); len(got) != 0 {
+		t.Errorf("published CPU classes %v without a class a claim may use", got)
+	}
+
+	if err := p.Reconfigure(draTestConfig("", "cpuset:0,1")); err != nil {
+		t.Fatalf("failed to reconfigure policy: %v", err)
+	}
+	if got := published(); len(got) != 0 {
+		t.Errorf("published CPU classes %v without CPU classes", got)
 	}
 }
 

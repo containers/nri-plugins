@@ -105,6 +105,9 @@ const (
 	draAttrLevel resourceapi.QualifiedName = "level"
 	// draAttrNumCPUs is the number of CPUs of a device, used or not.
 	draAttrNumCPUs resourceapi.QualifiedName = "numCPUs"
+	// draAttrCPUClasses lists the CPU classes a claim may use. The name has
+	// no domain. It is in the domain of our driver.
+	draAttrCPUClasses resourceapi.QualifiedName = "cpuClasses"
 	// The levels of our devices.
 	draLevelMachine  = "machine"
 	draLevelSocket   = "socket"
@@ -390,6 +393,9 @@ func (p *policy) draCPUDevice(group draCPUGroup) (resourceapi.Device, bool) {
 	})
 	attrs[draAttrSMTEnabled] = resourceapi.DeviceAttribute{BoolValue: ptr.To(p.sys.MaxThreadCount() > 1)}
 	attrs[draAttrNumCPUs] = resourceapi.DeviceAttribute{IntValue: ptr.To(int64(cpus.Size()))}
+	if classes := draCPUClasses(); len(classes) > 0 && p.options.Owner.DRAListAttributesSupported() {
+		attrs[draAttrCPUClasses] = resourceapi.DeviceAttribute{StringValues: classes}
+	}
 
 	return resourceapi.Device{
 		Name:                     group.name,
@@ -407,6 +413,18 @@ func (p *policy) draCPUDevice(group draCPUGroup) (resourceapi.Device, bool) {
 			},
 		},
 	}, true
+}
+
+// draCPUClasses returns the sorted names of the classes that a claim may use.
+func draCPUClasses() []string {
+	var names []string
+	for _, cc := range opt.CPUClasses {
+		if claimMayUseClass(cc) {
+			names = append(names, cc.Name)
+		}
+	}
+	slices.Sort(names)
+	return names
 }
 
 // draMemDevice returns the device of the memory group, or false if the

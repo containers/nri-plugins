@@ -1449,8 +1449,10 @@ on the claimed CPUs and memory nodes.
   The gate also makes the scheduler count claimed memory against the `memory`
   resource of the node.
 - The `DRAListTypeAttributes` feature gate (alpha) is optional. The plugin
-  checks at start whether the API server accepts list attributes, and
-  publishes the `pcieRoot` attribute only then.
+  checks at start whether the API server accepts list attributes. It
+  publishes the `pcieRoot` and `cpuClasses` attributes only then. Without
+  them, claims for a CPU class cannot be scheduled. The plugin then logs a
+  warning at start. Claims without a CPU class work as before.
 
 ### Devices
 
@@ -1490,6 +1492,19 @@ already allocated keep their CPUs. The devices have these attributes:
 | `smtEnabled` | bool | whether the CPUs have hyperthreading enabled |
 | `numCPUs` | int | the number of CPUs of the device, without the reserved CPUs |
 | `resource.kubernetes.io/pcieRoot` | list of strings | the PCIe roots of the sockets of the CPUs, with `DRAListTypeAttributes` only |
+| `cpuClasses` | list of strings | the CPU classes a claim may use, with `DRAListTypeAttributes` only |
+
+The `cpuClasses` attribute lists the sorted names of the
+[CPU classes](#cpu-class-definitions) a claim may use. A claim may not use a
+class with `pctPriority: high`. Such a class is for HP cores. The policy does
+not count the HP cores that claims take. A claim may not use a class with
+`sstClosID` either. Its CLOS settings can make it a class for HP cores. It may
+not use a class with `uncoreMinFreq`, `uncoreMaxFreq` or `turboPriority`
+either. These settings act on a whole
+package or die. A claim with them would change the CPUs of other workloads.
+The API server refuses a class name longer than 64 bytes in the attribute, so
+a claim may not use such a class. A device has no `cpuClasses` when no class
+is usable. The list changes with each reconfiguration.
 
 Which IDs a device has depends only on its level, so a selector works the
 same way on every machine. A socket device has no `numaNode`, even when its

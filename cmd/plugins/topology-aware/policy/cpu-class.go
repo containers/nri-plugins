@@ -17,6 +17,9 @@ package topologyaware
 import (
 	"fmt"
 
+	resourceapi "k8s.io/api/resource/v1"
+
+	cfgapi "github.com/containers/nri-plugins/pkg/apis/config/v1alpha1/resmgr/policy/topologyaware"
 	"github.com/containers/nri-plugins/pkg/resmgr/cache"
 	"github.com/containers/nri-plugins/pkg/utils/cpuset"
 )
@@ -24,6 +27,20 @@ import (
 func (p *policy) validateCpuClasses() error {
 	// currently cfgapi.Config.Validate() does enough validation for us.
 	return nil
+}
+
+// claimMayUseClass tells whether a DRA claim may use the CPU class. A class
+// for HP cores needs room for HP cores. Claims do not count that room. A class
+// with pctPriority high is for HP cores. A class with sstClosID can be for HP
+// cores too. The CLOS settings decide that at run time. Uncore frequencies and
+// turbo priority act on a whole package or die. A claim with them would change
+// the CPUs of other workloads. The API server refuses a name longer than 64
+// bytes in the cpuClasses attribute. The Helm chart's deviceclass.yaml has the
+// same test. Change both together.
+func claimMayUseClass(cc *cfgapi.CPUClass) bool {
+	return cc.PctPriority != "high" && cc.SstClosID == nil &&
+		cc.UncoreMinFreq == 0 && cc.UncoreMaxFreq == 0 && cc.TurboPriority == 0 &&
+		len(cc.Name) <= resourceapi.DeviceAttributeMaxValueLength
 }
 
 func (p *policy) setReservedPoolCpuClass() {

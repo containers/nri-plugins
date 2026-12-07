@@ -622,6 +622,11 @@ func (p *policy) initialize() error {
 
 		p.resetCpuClass("initialize", p.allowed)
 		p.setReservedPoolCpuClass()
+
+		owner := p.options.Owner
+		if owner.DRAEnabled() && !owner.DRAListAttributesSupported() && len(draCPUClasses()) > 0 {
+			log.Warnf("the API server does not accept DRA list attributes: claims for CPU classes cannot be scheduled on this node")
+		}
 	}
 
 	if _, err := irq.SetAllowedInterrupts(opt.ControllableInterrupts); err != nil {
