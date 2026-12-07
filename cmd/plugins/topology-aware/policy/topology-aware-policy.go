@@ -117,6 +117,10 @@ func (p *policy) Setup(opts *policyapi.BackendOptions) error {
 		return policyError("failed to initialize %s policy: %w", err)
 	}
 
+	if err := p.checkDRAValues(cfg.CPUClasses); err != nil {
+		return policyError("failed to initialize %s policy: %w", PolicyName, err)
+	}
+
 	opt = cfg
 	defaultPrio = cfg.DefaultCPUPriority.Value()
 
@@ -530,6 +534,12 @@ func (p *policy) Reconfigure(newCfg any) error {
 
 	log.Infof("updated configuration: %+v", cfg)
 
+	// The check goes before initialize(), because initialize() writes the
+	// new CPU classes to the hardware.
+	if err := p.checkDRAValues(cfg.CPUClasses); err != nil {
+		return policyError("failed to reconfigure: %v", err)
+	}
+
 	savedPolicy := *p
 	allocations := savedPolicy.allocations.clone()
 
@@ -622,6 +632,11 @@ func (p *policy) initialize() error {
 
 		p.resetCpuClass("initialize", p.allowed)
 		p.setReservedPoolCpuClass()
+
+		owner := p.options.Owner
+		if owner.DRAEnabled() && !owner.DRAListAttributesSupported() && len(draCPUClasses(opt.CPUClasses)) > 0 {
+			log.Warnf("the API server does not accept DRA list attributes: claims through a CPU class DeviceClass cannot be scheduled on this node")
+		}
 	}
 
 	if _, err := irq.SetAllowedInterrupts(opt.ControllableInterrupts); err != nil {

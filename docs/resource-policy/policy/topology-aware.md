@@ -1449,8 +1449,11 @@ on the claimed CPUs and memory nodes.
   The gate also makes the scheduler count claimed memory against the `memory`
   resource of the node.
 - The `DRAListTypeAttributes` feature gate (alpha) is optional. The plugin
-  checks at start whether the API server accepts list attributes, and
-  publishes the `pcieRoot` attribute only then.
+  checks at start whether the API server accepts list attributes. It
+  publishes the `pcieRoot` and `cpuClasses` attributes only then. Without
+  the gate, the scheduler cannot place claims through the `DeviceClass` of a
+  CPU class. The plugin logs a warning about this at start and on each
+  reconfiguration. Claims without a CPU class work as before.
 
 ### Devices
 
@@ -1490,6 +1493,27 @@ already allocated keep their CPUs. The devices have these attributes:
 | `smtEnabled` | bool | whether the CPUs have hyperthreading enabled |
 | `numCPUs` | int | the number of CPUs of the device, without the reserved CPUs |
 | `resource.kubernetes.io/pcieRoot` | list of strings | the PCIe roots of the sockets of the CPUs, with `DRAListTypeAttributes` only |
+| `cpuClasses` | list of strings | the CPU classes a claim may use, with `DRAListTypeAttributes` only |
+
+The `cpuClasses` attribute lists the sorted names of the
+[CPU classes](#cpu-class-definitions) a claim may use. A claim may not use a
+class with `pctPriority: high`. Such a class is for HP cores. The policy does
+not count the HP cores that claims take. A claim may also not use a class with
+`sstClosID`, because its CLOS settings can make it a class for HP cores.
+Classes with `uncoreMinFreq`, `uncoreMaxFreq` or `turboPriority` are not for
+claims either. These settings act on a whole package or die. So a claim with
+them would change the CPUs of other workloads. The API server refuses a class
+name longer than 64 bytes in the attribute, so a claim may not use such a
+class. A device has no `cpuClasses` when no class is usable. The policy
+updates the list on each reconfiguration.
+
+The API server accepts at most 48 attribute values per device. Each item of a
+list counts as one value. The machine device lists every PCIe root of the
+host, so it has the most values. The policy refuses a configuration that would
+give a CPU device more than 48 values. A reconfiguration then fails and keeps
+the old configuration. A start fails with an error that names the device and
+its number of values. On a host with many PCIe roots, remove CPU classes that
+claims do not need.
 
 Which IDs a device has depends only on its level, so a selector works the
 same way on every machine. A socket device has no `numaNode`, even when its

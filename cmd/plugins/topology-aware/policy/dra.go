@@ -105,6 +105,9 @@ const (
 	draAttrLevel resourceapi.QualifiedName = "level"
 	// draAttrNumCPUs is the number of CPUs of a device, used or not.
 	draAttrNumCPUs resourceapi.QualifiedName = "numCPUs"
+	// draAttrCPUClasses lists the CPU classes a claim may use. The name has
+	// no domain. It is in the domain of our driver.
+	draAttrCPUClasses resourceapi.QualifiedName = "cpuClasses"
 	// The levels of our devices.
 	draLevelMachine  = "machine"
 	draLevelSocket   = "socket"
@@ -385,16 +388,10 @@ func (p *policy) draCPUDevice(group draCPUGroup) (resourceapi.Device, bool) {
 		return resourceapi.Device{}, false
 	}
 
-	attrs := p.draAttributes(group.draGroup, func(pkg system.CPUPackage) bool {
-		return !pkg.CPUSet().Intersection(cpus).IsEmpty()
-	})
-	attrs[draAttrSMTEnabled] = resourceapi.DeviceAttribute{BoolValue: ptr.To(p.sys.MaxThreadCount() > 1)}
-	attrs[draAttrNumCPUs] = resourceapi.DeviceAttribute{IntValue: ptr.To(int64(cpus.Size()))}
-
 	return resourceapi.Device{
 		Name:                     group.name,
 		AllowMultipleAllocations: ptr.To(true),
-		Attributes:               attrs,
+		Attributes:               p.draCPUAttributes(group.draGroup, cpus, draCPUClasses(opt.CPUClasses)),
 		Capacity: map[resourceapi.QualifiedName]resourceapi.DeviceCapacity{
 			draCapacityCPU: draWholeCapacity(int64(capacity), *resource.NewQuantity(1, resource.DecimalSI)),
 		},
@@ -407,6 +404,63 @@ func (p *policy) draCPUDevice(group draCPUGroup) (resourceapi.Device, bool) {
 			},
 		},
 	}, true
+}
+
+// draCPUAttributes returns the attributes of a CPU device with the given CPUs
+// and the CPU classes a claim may use.
+func (p *policy) draCPUAttributes(group draGroup, cpus cpuset.CPUSet, classes []string) map[resourceapi.QualifiedName]resourceapi.DeviceAttribute {
+	attrs := p.draAttributes(group, func(pkg system.CPUPackage) bool {
+		return !pkg.CPUSet().Intersection(cpus).IsEmpty()
+	})
+	attrs[draAttrSMTEnabled] = resourceapi.DeviceAttribute{BoolValue: ptr.To(p.sys.MaxThreadCount() > 1)}
+	attrs[draAttrNumCPUs] = resourceapi.DeviceAttribute{IntValue: ptr.To(int64(cpus.Size()))}
+	if len(classes) > 0 && p.options.Owner.DRAListAttributesSupported() {
+		attrs[draAttrCPUClasses] = resourceapi.DeviceAttribute{StringValues: classes}
+	}
+	return attrs
+}
+
+// checkDRAValues returns an error if a CPU device would have more attribute
+// values than the API server accepts with the CPU classes in classes. The API
+// server would refuse the whole ResourceSlice, so the node would publish no
+// device at all.
+func (p *policy) checkDRAValues(classes []*cfgapi.CPUClass) error {
+	names := draCPUClasses(classes)
+	if len(names) == 0 || !p.options.Owner.DRAEnabled() {
+		return nil
+	}
+	for _, group := range p.cpuGroups {
+		// A device has at most the CPUs of its group.
+		attrs := p.draCPUAttributes(group.draGroup, group.cpus, names)
+		if n := draValueCount(attrs); n > resourceapi.ResourceSliceMaxAttributeValuesPerDevice {
+			return fmt.Errorf("CPU device %s would have %d attribute values with %d CPU classes for claims, but the API server accepts at most %d",
+				group.name, n, len(names), resourceapi.ResourceSliceMaxAttributeValuesPerDevice)
+		}
+	}
+	return nil
+}
+
+// draValueCount returns the number of attribute values in attrs, counted as
+// the API server counts them. Each item of a list is one value.
+func draValueCount(attrs map[resourceapi.QualifiedName]resourceapi.DeviceAttribute) int {
+	n := 0
+	for _, a := range attrs {
+		n += max(1, len(a.BoolValues)+len(a.IntValues)+len(a.StringValues)+len(a.VersionValues))
+	}
+	return n
+}
+
+// draCPUClasses returns the sorted names of the classes in classes that a
+// claim may use.
+func draCPUClasses(classes []*cfgapi.CPUClass) []string {
+	var names []string
+	for _, cc := range classes {
+		if claimMayUseClass(cc) {
+			names = append(names, cc.Name)
+		}
+	}
+	slices.Sort(names)
+	return names
 }
 
 // draMemDevice returns the device of the memory group, or false if the
