@@ -263,8 +263,10 @@ func draMemGroups(sys system.System) []draMemGroup {
 	for _, id := range normal.Slice() {
 		node := sys.Node(id)
 		ids := map[resourceapi.QualifiedName]int64{deviceattribute.StandardDeviceAttributeNUMANode: int64(id)}
-		if pkg := node.PackageID(); pkg != idset.Unknown {
-			ids[draAttrSocketID] = int64(pkg)
+		if socket, ok := draNodeSocket(sys, id); ok {
+			ids[draAttrSocketID] = int64(socket)
+		} else {
+			log.Infof("NUMA node %d is in no socket", id)
 		}
 		groups = append(groups, draMemGroup{
 			draGroup: draGroup{name: fmt.Sprintf(draMemNUMADeviceFormat, id), level: draLevelNUMANode, ids: ids},
@@ -300,9 +302,33 @@ func draMemGroups(sys system.System) []draMemGroup {
 }
 
 // draSocketNodes returns the nodes in the socket. They include the nodes
-// without CPUs that sysfs puts in the socket.
+// without CPUs that draNodeSocket puts in the socket.
 func draSocketNodes(sys system.System, socket idset.ID) []idset.ID {
-	return slices.DeleteFunc(sys.NodeIDs(), func(id idset.ID) bool { return sys.Node(id).PackageID() != socket })
+	return slices.DeleteFunc(sys.NodeIDs(), func(id idset.ID) bool {
+		s, ok := draNodeSocket(sys, id)
+		return !ok || s != socket
+	})
+}
+
+// draNodeSocket returns the socket of the node, or false if the node is in no
+// socket. A node without CPUs is in the socket of its closest DRAM node with
+// CPUs. If these closest nodes are in several sockets, the node is in none.
+func draNodeSocket(sys system.System, id idset.ID) (idset.ID, bool) {
+	if node := sys.Node(id); !node.CPUSet().IsEmpty() {
+		return node.PackageID(), true
+	}
+	closest, _ := sys.ClosestNodes(id, system.NodeOfDRAMType, system.NodeHasLocalCPUs)
+	if len(closest) == 0 {
+		return 0, false
+	}
+	sockets := idset.NewIDSet()
+	for _, cid := range closest[0].Members() {
+		sockets.Add(sys.Node(cid).PackageID())
+	}
+	if sockets.Size() != 1 {
+		return 0, false
+	}
+	return sockets.Members()[0], true
 }
 
 // draDevices returns a device for each CPU group with CPUs for claims. It

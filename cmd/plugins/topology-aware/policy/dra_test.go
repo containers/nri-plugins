@@ -585,6 +585,46 @@ func TestDRAMemDevicesMovable(t *testing.T) {
 	}
 }
 
+// TestDRANodeSocket checks that a node without CPUs is in the socket of its
+// closest DRAM node with CPUs. A node with equally close nodes in two
+// sockets is in no socket.
+func TestDRANodeSocket(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		topo harness.Topology
+		want map[idset.ID]idset.ID
+	}{
+		{
+			// Two sockets with one DRAM node each, then two HBM nodes and two
+			// PMEM nodes without CPUs.
+			name: "n6-hbm-cxl",
+			topo: genN6HbmCxl,
+			want: map[idset.ID]idset.ID{0: 0, 1: 1, 2: 0, 3: 1, 4: 0, 5: 1},
+		},
+		{
+			name: "equidistant",
+			topo: harness.Topology{
+				{Mem: "2G", Cores: 2, Packages: 2},
+				{Mem: "1G", NodeDist: map[int]int{0: 20, 1: 20}},
+			},
+			want: map[idset.ID]idset.ID{0: 0, 1: 1},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sys := harness.NewMachine(t, tc.topo, harness.Host{})
+			got := map[idset.ID]idset.ID{}
+			for _, id := range sys.NodeIDs() {
+				if socket, ok := draNodeSocket(sys, id); ok {
+					got[id] = socket
+				}
+			}
+			if !maps.Equal(got, tc.want) {
+				t.Errorf("got node sockets %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestDRAMemDevicesN4c16 checks the memory devices of the e2e VM.
 func TestDRAMemDevicesN4c16(t *testing.T) {
 	sys := harness.NewMachine(t, genN4c16, harness.Host{})
