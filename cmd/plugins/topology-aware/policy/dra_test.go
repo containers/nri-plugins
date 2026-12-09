@@ -77,6 +77,25 @@ func (o *draTestOwner) DRAListAttributesSupported() bool { return o.listAttribut
 // nodes of 28 CPUs each with SMT on, two nodes with memory but no CPUs, and
 // CPUs 4-7,60-63 kernel-isolated, two of them in each of the four nodes.
 
+// Some tests run on the topology of an e2e VM instead. This file defines these
+// topologies, because builds with the e2eish_generate tag leave out the
+// generated e2eish files.
+var (
+	// draTestN4c16 is the n4c16 VM: 2 sockets with 2 NUMA nodes of 4 CPUs
+	// each.
+	draTestN4c16 = harness.Topology{{Mem: "2G", Cores: 2, Nodes: 2, Packages: 2}}
+	// draTestN6HbmCxl is the n6-hbm-cxl VM: 2 sockets with a node of 4 CPUs
+	// each. Nodes 2 and 3 are HBM nodes close to the sockets. Nodes 4 and 5
+	// are PMEM nodes far from them. These four nodes have no CPUs.
+	draTestN6HbmCxl = harness.Topology{
+		{Mem: "2G", Cores: 2, Threads: 2, Nodes: 1, Packages: 2},
+		{Mem: "1G", NodeDist: map[int]int{0: 15, 1: 30, 2: 10, 3: 35}},
+		{Mem: "1G", NodeDist: map[int]int{0: 30, 1: 15, 2: 35, 3: 10}},
+		{Mem: "4G", NodeDist: map[int]int{0: 60, 1: 70, 2: 62, 3: 72, 4: 10, 5: 75}},
+		{Mem: "4G", NodeDist: map[int]int{0: 70, 1: 60, 2: 72, 3: 62, 4: 75, 5: 10}},
+	}
+)
+
 // draTestConfig is a configuration with the given available and reserved CPUs.
 func draTestConfig(available, reserved string) *cfgapi.Config {
 	cfg := &cfgapi.Config{
@@ -501,7 +520,7 @@ func TestDRAMemDevices(t *testing.T) {
 // device has one memory type. A node without CPUs is in the socket of its
 // closest DRAM node with CPUs.
 func TestDRAMemDevicesHBM(t *testing.T) {
-	sys := harness.NewMachine(t, genN6HbmCxl, harness.Host{})
+	sys := harness.NewMachine(t, draTestN6HbmCxl, harness.Host{})
 	_, owner := draTestPolicy(t, sys, draTestConfig("", "cpuset:0"))
 
 	type device struct {
@@ -568,7 +587,7 @@ func TestDRAMemDevicesMovable(t *testing.T) {
 		{movable: "2-3"},
 	} {
 		t.Run(tc.movable, func(t *testing.T) {
-			sys := harness.NewMachine(t, genN6HbmCxl, harness.Host{Movable: tc.movable})
+			sys := harness.NewMachine(t, draTestN6HbmCxl, harness.Host{Movable: tc.movable})
 			_, owner := draTestPolicy(t, sys, draTestConfig("", "cpuset:0"))
 
 			var names []string
@@ -598,7 +617,7 @@ func TestDRANodeSocket(t *testing.T) {
 			// Two sockets with one DRAM node each, then two HBM nodes and two
 			// PMEM nodes without CPUs.
 			name: "n6-hbm-cxl",
-			topo: genN6HbmCxl,
+			topo: draTestN6HbmCxl,
 			want: map[idset.ID]idset.ID{0: 0, 1: 1, 2: 0, 3: 1, 4: 0, 5: 1},
 		},
 		{
@@ -627,7 +646,7 @@ func TestDRANodeSocket(t *testing.T) {
 
 // TestDRAMemDevicesN4c16 checks the memory devices of the e2e VM.
 func TestDRAMemDevicesN4c16(t *testing.T) {
-	sys := harness.NewMachine(t, genN4c16, harness.Host{})
+	sys := harness.NewMachine(t, draTestN4c16, harness.Host{})
 	_, owner := draTestPolicy(t, sys, draTestConfig("", "cpuset:15"))
 
 	names := slices.Sorted(maps.Keys(draMemDeviceSummary(owner.devices)))
@@ -699,7 +718,7 @@ func draTestMemContainer(id, cpu, mem string) *pinnedContainer {
 // the zone also has a PMEM node. libmem then charges no container memory to
 // the DRAM node alone.
 func TestDRAMemDevicesFollowFreeMemory(t *testing.T) {
-	p, owner := draTestPolicy(t, harness.NewMachine(t, genN4c16, harness.Host{}), draTestConfig("", "cpuset:15"))
+	p, owner := draTestPolicy(t, harness.NewMachine(t, draTestN4c16, harness.Host{}), draTestConfig("", "cpuset:15"))
 
 	idle := draMemDeviceSummary(owner.devices)
 	check := func(what string, lower map[string]int64) {
@@ -770,7 +789,7 @@ func draMemCapacities(p *policy) map[string]int64 {
 // draTestMemPolicy returns a policy on the e2e VM. There, socket 0 has nodes 0
 // and 1. Socket 1 has nodes 2 and 3. Each node has 2Gi of DRAM.
 func draTestMemPolicy(t *testing.T) *policy {
-	p, _ := draTestPolicy(t, harness.NewMachine(t, genN4c16, harness.Host{}), draTestConfig("", "cpuset:15"))
+	p, _ := draTestPolicy(t, harness.NewMachine(t, draTestN4c16, harness.Host{}), draTestConfig("", "cpuset:15"))
 	return p
 }
 
@@ -860,7 +879,7 @@ func TestAllocateMemClaim(t *testing.T) {
 // TestAllocateMemClaimHBM checks that an HBM claim gets memory of HBM nodes
 // only. A claim with CPUs and HBM gets each from its own device.
 func TestAllocateMemClaimHBM(t *testing.T) {
-	sys := harness.NewMachine(t, genN6HbmCxl, harness.Host{})
+	sys := harness.NewMachine(t, draTestN6HbmCxl, harness.Host{})
 	p, _ := draTestPolicy(t, sys, draTestConfig("", "cpuset:0"))
 
 	// HBM node 2 is in socket 0. HBM node 3 is in socket 1.
@@ -979,7 +998,7 @@ func TestMemClaimLeavesContainer(t *testing.T) {
 // TestRestoreMemClaims checks that memory claims keep their nodes across a
 // restart. The devices then have the same capacities as before.
 func TestRestoreMemClaims(t *testing.T) {
-	sys := harness.NewMachine(t, genN4c16, harness.Host{})
+	sys := harness.NewMachine(t, draTestN4c16, harness.Host{})
 	dir := t.TempDir()
 	cfg := draTestConfig("", "cpuset:15")
 	p, err := draRestart(t, dir, sys, cfg)
@@ -1020,7 +1039,7 @@ func TestRestoreMemClaims(t *testing.T) {
 // memory claim has too little memory for it. The saved claim stays. A restart
 // on the machine with the old memory restores it.
 func TestRestoreMemClaimRefused(t *testing.T) {
-	sys := harness.NewMachine(t, genN4c16, harness.Host{})
+	sys := harness.NewMachine(t, draTestN4c16, harness.Host{})
 	small := harness.NewMachine(t, harness.Topology{{Mem: "1G", Cores: 2, Nodes: 2, Packages: 2}}, harness.Host{})
 	dir := t.TempDir()
 	cfg := draTestConfig("", "cpuset:15")
@@ -1049,8 +1068,8 @@ func TestRestoreMemClaimRefused(t *testing.T) {
 // claim then holds memory on both HBM nodes. The policy no longer publishes
 // the device of the claim. Preparing the claim again still succeeds.
 func TestRestoreMemClaimMovable(t *testing.T) {
-	sys := harness.NewMachine(t, genN6HbmCxl, harness.Host{})
-	movable := harness.NewMachine(t, genN6HbmCxl, harness.Host{Movable: "3"})
+	sys := harness.NewMachine(t, draTestN6HbmCxl, harness.Host{})
+	movable := harness.NewMachine(t, draTestN6HbmCxl, harness.Host{Movable: "3"})
 	dir := t.TempDir()
 	cfg := draTestConfig("", "cpuset:0")
 	p, err := draRestart(t, dir, sys, cfg)
@@ -1080,8 +1099,8 @@ func TestRestoreMemClaimMovable(t *testing.T) {
 // claim after the node of its memory lost its normal memory. The policy no
 // longer publishes the memory device. The claim still keeps its memory.
 func TestRestoreMovedMemClaimMovable(t *testing.T) {
-	sys := harness.NewMachine(t, genN6HbmCxl, harness.Host{})
-	movable := harness.NewMachine(t, genN6HbmCxl, harness.Host{Movable: "3"})
+	sys := harness.NewMachine(t, draTestN6HbmCxl, harness.Host{})
+	movable := harness.NewMachine(t, draTestN6HbmCxl, harness.Host{Movable: "3"})
 	dir := t.TempDir()
 	p, err := draRestart(t, dir, sys, draTestConfig("", "cpuset:0"))
 	if err != nil {
@@ -1112,7 +1131,7 @@ func TestRestoreMovedMemClaimMovable(t *testing.T) {
 // to the container. The test runs on the e2e VM. There, each node has 2Gi.
 // The mock container panics if the policy sets its memory limit.
 func TestPinClaimedMems(t *testing.T) {
-	sys := harness.NewMachine(t, genN4c16, harness.Host{})
+	sys := harness.NewMachine(t, draTestN4c16, harness.Host{})
 	for _, tc := range []struct {
 		name    string
 		results []resourceapi.DeviceRequestAllocationResult
@@ -1237,7 +1256,7 @@ func TestPinClaimedMems(t *testing.T) {
 func TestClaimedMemsFollowZoneUpdate(t *testing.T) {
 	cfg := draTestConfig("", "cpuset:15")
 	cfg.PinMemory = true
-	p, _ := draTestPolicy(t, harness.NewMachine(t, genN4c16, harness.Host{}), cfg)
+	p, _ := draTestPolicy(t, harness.NewMachine(t, draTestN4c16, harness.Host{}), cfg)
 
 	allocateClaim(t, p, "a", draTestMemResult("memdevnuma001", "512Mi"))
 	c := draTestMemContainer("c", "1", "256Mi")
@@ -1256,7 +1275,7 @@ func TestClaimedMemsFollowZoneUpdate(t *testing.T) {
 // HBM claim runs with the HBM node in cpuset.mems. Its interleave memory
 // policy is over the HBM node too.
 func TestClaimedHBMInterleave(t *testing.T) {
-	sys := harness.NewMachine(t, genN6HbmCxl, harness.Host{})
+	sys := harness.NewMachine(t, draTestN6HbmCxl, harness.Host{})
 	cfg := draTestConfig("", "cpuset:0")
 	cfg.PinCPU, cfg.PinMemory = true, true
 	p, _ := draTestPolicy(t, sys, cfg)
@@ -1297,7 +1316,7 @@ func TestClaimedHBMInterleave(t *testing.T) {
 // claim goes to the pool of the HBM node. Its cpuset.mems has the HBM node and
 // its own memory zone.
 func TestClaimedHBMOnly(t *testing.T) {
-	sys := harness.NewMachine(t, genN6HbmCxl, harness.Host{})
+	sys := harness.NewMachine(t, draTestN6HbmCxl, harness.Host{})
 	cfg := draTestConfig("", "cpuset:0")
 	cfg.PinCPU, cfg.PinMemory = true, true
 	p, _ := draTestPolicy(t, sys, cfg)
@@ -1329,7 +1348,7 @@ func TestClaimedCPULessDRAMOnly(t *testing.T) {
 	if harness.Reexec(t, `OVERRIDE_SYS_MEMORY_TYPE={"2": "HBM", "3": "HBM"}`) {
 		return
 	}
-	p, _ := draTestPolicy(t, harness.NewMachine(t, genN6HbmCxl, harness.Host{}), draTestConfig("", "cpuset:0"))
+	p, _ := draTestPolicy(t, harness.NewMachine(t, draTestN6HbmCxl, harness.Host{}), draTestConfig("", "cpuset:0"))
 
 	// DRAM node 4 has no CPUs. It is in socket 0, next to DRAM node 0.
 	allocateClaim(t, p, "a", draTestMemResult("memdevnuma004", "512Mi"))
@@ -1349,7 +1368,7 @@ func TestClaimedCPULessDRAMOnly(t *testing.T) {
 func TestClaimedMemsOnlyMemoryPolicy(t *testing.T) {
 	cfg := draTestConfig("", "cpuset:15")
 	cfg.PinCPU = true
-	p, _ := draTestPolicy(t, harness.NewMachine(t, genN4c16, harness.Host{}), cfg)
+	p, _ := draTestPolicy(t, harness.NewMachine(t, draTestN4c16, harness.Host{}), cfg)
 
 	claim := draTestClaimWithConfigs("a",
 		draTestMemoryPolicy(resourceapi.AllocationConfigSourceClaim, "interleave", "cpu-nodes"))
@@ -1377,7 +1396,7 @@ func TestClaimedMemsOnlyMemoryPolicy(t *testing.T) {
 // L3 cache pool of that node.
 func TestClaimedMemsL3Pools(t *testing.T) {
 	// Each NUMA node has two L3 caches of two CPUs.
-	sys := harness.NewMachine(t, genN4c16, harness.Host{
+	sys := harness.NewMachine(t, draTestN4c16, harness.Host{
 		Caches: `[{"cpusets":["0-1","2-3","4-5","6-7","8-9","10-11","12-13","14-15"],"level":3,"size":"16M"}]`,
 	})
 	cfg := draTestConfig("", "cpuset:15")
@@ -1455,7 +1474,7 @@ func TestClaimedMemsIsolatedWiderPool(t *testing.T) {
 func TestClaimedMemsWiderPool(t *testing.T) {
 	cfg := draTestConfig("", "cpuset:15")
 	cfg.PinCPU, cfg.PinMemory = true, true
-	p, _ := draTestPolicy(t, harness.NewMachine(t, genN4c16, harness.Host{}), cfg)
+	p, _ := draTestPolicy(t, harness.NewMachine(t, draTestN4c16, harness.Host{}), cfg)
 
 	// Node 1 has 4 CPUs. Socket 0 has 8.
 	allocateClaim(t, p, "a", draTestMemResult("memdevnuma001", "512Mi"))
