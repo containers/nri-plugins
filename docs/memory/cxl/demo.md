@@ -508,10 +508,10 @@ The readers use one of two accesses:
 | M5 | a reader starts on each VM with a read-only share of `llm0`, using the first access. The client starts on VM2 |
 | M6 | the client asks each reader once, and the model calls the tool |
 | M7 | benchmark, each reader alone |
-| M8 | benchmark, all readers at once |
+| M8 | benchmark, all readers at once. With direct access, it also reports the latency and the bandwidth of the device memory ([below](#latency-and-bandwidth-of-the-device-memory)) |
 | M9 | (host) the model is in host memory once, because every qemu maps the same pages |
 | M10 | the readers start again with the other access |
-| M11 to M13 | ask and benchmark again |
+| M11 to M13 | ask and benchmark again. M13 reports the latency and the bandwidth if its access is direct |
 | M14 | (host) the memory again, to compare with M9: with cached access, each VM holds a copy of the model |
 | M15 | everything goes away |
 
@@ -649,6 +649,18 @@ a link level.
 
 `demo latency links` lists the levels. `demo latency status` shows the
 limits and the current frequency of every uncore die.
+
+### Latency and bandwidth of the device memory
+
+If `mlc` (Intel Memory Latency Checker) and `pcm-memory` (Intel PCM)
+are in the PATH of `demo llm-share`, the benchmark of all readers at
+once with direct access reports the latency and the bandwidth of the
+device memory. That is M8, or M13 with `DEMO_LLM_ACCESS=cached`. Just
+before the benchmark, `mlc` measures the idle latency from a CPU of
+socket 0 to the first node of the device memory. During the benchmark,
+`pcm-memory` measures the read bandwidth of the memory of the device's
+socket. The step runs both tools with sudo and saves their values with
+the benchmark.
 
 ## Look inside
 
