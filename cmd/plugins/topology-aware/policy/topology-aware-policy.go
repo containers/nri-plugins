@@ -120,7 +120,6 @@ func (p *policy) Setup(opts *policyapi.BackendOptions) error {
 	opt = cfg
 	defaultPrio = cfg.DefaultCPUPriority.Value()
 
-	defer p.commitCpuClasses("setup")
 	defer p.applyIrqAffinity("setup")
 
 	if err := p.initialize(); err != nil {
@@ -134,6 +133,11 @@ func (p *policy) Setup(opts *policyapi.BackendOptions) error {
 	if err := p.restoreClaims(); err != nil {
 		return policyError("failed to initialize %s policy: %w", PolicyName, err)
 	}
+
+	// Setup writes the CPU classes only when it succeeds. A failed setup
+	// would otherwise put the shared pool's class on the CPUs of running
+	// claims.
+	p.commitCpuClasses("setup")
 
 	log.Infof("***** default CPU priority is %s", defaultPrio)
 
@@ -536,6 +540,15 @@ func (p *policy) Reconfigure(newCfg any) error {
 	opt = cfg
 	p.cfg = cfg
 	defaultPrio = cfg.DefaultCPUPriority.Value()
+
+	// The check goes before initialize(), which already sets up the CPU
+	// classes of the new configuration in the hardware.
+	if err := p.checkHeldClasses(allocations.claims); err != nil {
+		*p = savedPolicy
+		opt = p.cfg
+		defaultPrio = p.cfg.DefaultCPUPriority.Value()
+		return policyError("failed to reconfigure: %v", err)
+	}
 
 	defer p.commitCpuClasses("reconfigure")
 	defer p.applyIrqAffinity("reconfigure")

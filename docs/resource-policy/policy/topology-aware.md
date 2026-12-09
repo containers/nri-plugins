@@ -1915,6 +1915,12 @@ without a class get the new default. If a claim may not use the default
 class, requests without `cpuClass` get no class. The policy then logs at
 start that claims do not get the default class.
 
+A reconfiguration fails if it removes a class that a claim holds. It also
+fails if it changes the class so that a claim may not use it. The old
+configuration then stays. A restart with such a configuration fails. The
+configuration status names the claim. The saved claims stay. Revert the
+configuration to start the plugin again.
+
 Preparing fails in these cases. The pod events say why.
 
 - The configuration has no CPU classes.

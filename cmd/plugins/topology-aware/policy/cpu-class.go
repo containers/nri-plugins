@@ -16,6 +16,7 @@ package topologyaware
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 
 	resourceapi "k8s.io/api/resource/v1"
@@ -57,6 +58,22 @@ func (p *policy) checkClaimClass(name string) error {
 	if !claimMayUseClass(opt.CPUClasses[i]) {
 		return fmt.Errorf("a claim may not use CPU class %q: it has HP cores, sstClosID, uncore frequencies, turbo priority or a name longer than %d bytes",
 			name, resourceapi.DeviceAttributeMaxValueLength)
+	}
+	return nil
+}
+
+// checkHeldClasses returns an error if a DRA claim holds a CPU class that a
+// claim may not use in the configuration in opt.
+func (p *policy) checkHeldClasses(claims map[string]*claim) error {
+	for _, uid := range slices.Sorted(maps.Keys(claims)) {
+		for _, class := range claims[uid].classes {
+			if class == "" {
+				continue
+			}
+			if err := p.checkClaimClass(class); err != nil {
+				return policyError("DRA claim %s holds a CPU class: %w", uid, err)
+			}
+		}
 	}
 	return nil
 }

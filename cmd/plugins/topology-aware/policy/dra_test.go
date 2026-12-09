@@ -4804,6 +4804,88 @@ func TestReconfigureKeepsClaimCPUClass(t *testing.T) {
 	allocateClaimWithClass(t, p, "a", "powersave")
 }
 
+// draTestDropClass returns a copy of cfg without the CPU class powersave. With
+// hp, the copy keeps powersave and makes it a class for HP cores.
+func draTestDropClass(cfg *cfgapi.Config, hp bool) *cfgapi.Config {
+	cfg = cfg.DeepCopy()
+	i := slices.IndexFunc(cfg.CPUClasses, func(cc *cfgapi.CPUClass) bool { return cc.Name == "powersave" })
+	if hp {
+		cfg.CPUClasses[i].PctPriority = "high"
+	} else {
+		cfg.CPUClasses = slices.Delete(cfg.CPUClasses, i, i+1)
+	}
+	return cfg
+}
+
+// Test that a reconfiguration fails when it removes a claim's CPU class or
+// makes it a class for HP cores. The old configuration stays. The claim's CPUs
+// keep the class.
+func TestReconfigureRefusesHeldClass(t *testing.T) {
+	for _, hp := range []bool{false, true} {
+		t.Run(fmt.Sprintf("hp=%v", hp), func(t *testing.T) {
+			p, out := draTestClassPolicy(t, "")
+			a := allocateClaimWithClass(t, p, "a", "powersave")
+			out.Reset()
+
+			err := p.Reconfigure(draTestDropClass(p.cfg, hp))
+			if err == nil || !strings.Contains(err.Error(), "DRA claim a holds a CPU class") {
+				t.Fatalf("got error %v, expected one naming claim a", err)
+			}
+			if got := draTestClassesSet(out); len(got) != 0 {
+				t.Errorf("refused reconfiguration set CPU classes %v, expected none", got)
+			}
+			if err := p.checkClaimClass("powersave"); err != nil {
+				t.Errorf("old configuration lost after a refused reconfiguration: %v", err)
+			}
+			if again := allocateClaimWithClass(t, p, "a", "powersave"); !again.Equals(a) {
+				t.Errorf("claim a has CPUs %s after a refused reconfiguration, expected %s", again, a)
+			}
+		})
+	}
+}
+
+// Test that a restart fails when its configuration removes a claim's CPU class
+// or makes it a class for HP cores. The failed restart sets no CPU classes.
+// The saved claim stays. A restart with the old configuration restores it with
+// its class.
+func TestRestoreRefusesHeldClass(t *testing.T) {
+	sys := testServerSystem(t)
+	for _, hp := range []bool{false, true} {
+		t.Run(fmt.Sprintf("hp=%v", hp), func(t *testing.T) {
+			out := draTestClassLog(t)
+			dir := t.TempDir()
+			cfg := draTestConfig("", draTestReserved(sys))
+			draTestAddClasses(cfg, "")
+			p, err := draRestart(t, dir, sys, cfg)
+			if err != nil {
+				t.Fatalf("failed to set up policy: %v", err)
+			}
+			a := allocateClaimWithClass(t, p, "a", "powersave")
+			out.Reset()
+
+			_, err = draRestart(t, dir, sys, draTestDropClass(cfg, hp))
+			if err == nil || !strings.Contains(err.Error(), "DRA claim a holds a CPU class") {
+				t.Fatalf("got error %v, expected one naming claim a", err)
+			}
+			if got := draTestClassesSet(out); len(got) != 0 {
+				t.Errorf("refused restart set CPU classes %v, expected none", got)
+			}
+
+			out.Reset()
+			p, err = draRestart(t, dir, sys, cfg)
+			if err != nil {
+				t.Fatalf("failed to restart policy with the old configuration: %v", err)
+			}
+			if got := p.allocations.claims["a"].ExclusiveCPUs(); !got.Equals(a) {
+				t.Errorf("claim a has CPUs %s after a restart, expected %s", got, a)
+			}
+			if got, expected := draTestClassesSet(out), draTestClaimClassesAfterReset(p); !reflect.DeepEqual(got, expected) {
+				t.Errorf("restart set CPU classes %v, expected %v", got, expected)
+			}
+		})
+	}
+}
+
 // Test that a restart sets a claim's CPU class on its CPUs again. A claim that
 // moves to other CPUs gets the class on its new CPUs.
 func TestRestoreClaimCPUClass(t *testing.T) {
