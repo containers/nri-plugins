@@ -19,9 +19,9 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -137,14 +137,11 @@ func TestDRADefaultClassIsTheChartsOwn(t *testing.T) {
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
 
-	var plain []string
-	for _, line := range strings.Split(string(data), "\n") {
-		if !strings.Contains(line, "{{") {
-			plain = append(plain, line)
-		}
-	}
+	// A helm directive may span several lines. So the regexp drops each
+	// directive as a whole.
+	plain := regexp.MustCompile(`(?s)\{\{.*?\}\}`).ReplaceAll(data, nil)
 	chart := &resourceapi.DeviceClass{}
-	require.NoError(t, yaml.UnmarshalStrict([]byte(strings.Join(plain, "\n")), chart),
+	require.NoError(t, yaml.UnmarshalStrict(plain, chart),
 		"the DeviceClass of the chart parses with its helm directives dropped")
 
 	class := defaultDeviceClass(draTestDriver)
