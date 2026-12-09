@@ -16,6 +16,7 @@ package topologyaware
 
 import (
 	"fmt"
+	"slices"
 
 	resourceapi "k8s.io/api/resource/v1"
 
@@ -41,6 +42,23 @@ func claimMayUseClass(cc *cfgapi.CPUClass) bool {
 	return cc.PctPriority != "high" && cc.SstClosID == nil &&
 		cc.UncoreMinFreq == 0 && cc.UncoreMaxFreq == 0 && cc.TurboPriority == 0 &&
 		len(cc.Name) <= resourceapi.DeviceAttributeMaxValueLength
+}
+
+// checkClaimClass returns an error if a DRA claim may not use the CPU class
+// in the configuration in opt.
+func (p *policy) checkClaimClass(name string) error {
+	if len(opt.CPUClasses) == 0 {
+		return fmt.Errorf("CPU class %q: the node has no CPU classes", name)
+	}
+	i := slices.IndexFunc(opt.CPUClasses, func(cc *cfgapi.CPUClass) bool { return cc.Name == name })
+	if i < 0 {
+		return fmt.Errorf("unknown CPU class %q", name)
+	}
+	if !claimMayUseClass(opt.CPUClasses[i]) {
+		return fmt.Errorf("a claim may not use CPU class %q: it has HP cores, sstClosID, uncore frequencies, turbo priority or a name longer than %d bytes",
+			name, resourceapi.DeviceAttributeMaxValueLength)
+	}
+	return nil
 }
 
 func (p *policy) setReservedPoolCpuClass() {
