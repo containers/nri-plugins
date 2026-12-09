@@ -1430,7 +1430,9 @@ The topology-aware policy can allocate CPUs and memory to Kubernetes
 [Dynamic Resource Allocation](https://kubernetes.io/docs/concepts/scheduling-eviction/dynamic-resource-allocation/)
 (DRA) claims. With DRA enabled (`config.dra.enabled: true` in the Helm
 chart), the plugin registers the DRA driver `topology-aware.nri.io`, and the
-chart adds a `DeviceClass` of the same name. A pod uses a `ResourceClaim` to
+chart adds a `DeviceClass` of the same name. The chart also adds a `DeviceClass`
+for each CPU class that a claim may use. See
+[CPU Class of a Claim](#cpu-class-of-a-claim). A pod uses a `ResourceClaim` to
 claim CPUs or memory on a NUMA node, a socket or the machine. The scheduler
 picks a node with enough capacity. The policy runs the containers of the pod
 on the claimed CPUs and memory nodes.
@@ -1877,8 +1879,17 @@ leaves running, such as DaemonSet pods, lose the CPUs of their claims.
 
 A claim, or its device class, can set the [CPU class](#cpu-class-definitions)
 of the claimed CPUs. The `cpuClass` field of a `TopologyAwareClaimConfig`
-names an entry in `cpuClasses`. This claim takes two CPUs and runs them with
-the `powersave` class:
+names an entry in `cpuClasses`.
+
+The Helm chart adds a `DeviceClass` named `<class>.topology-aware.nri.io` for
+each class in `config.cpuClasses` that a claim may use. Its selector picks only
+CPU devices that list the class in their `cpuClasses` attribute. Its config sets
+`cpuClass` to the class. With DRA enabled, the chart fails to render when
+such a class name does not give a valid `DeviceClass` name. A valid name has
+only lowercase letters, digits, `-` and `.`, and starts and ends with a letter
+or a digit.
+
+This claim takes two CPUs and runs them with the `powersave` class:
 
 ```yaml
 apiVersion: resource.k8s.io/v1
@@ -1891,31 +1902,47 @@ spec:
       requests:
       - name: cpus
         exactly:
-          deviceClassName: topology-aware.nri.io
-          selectors:
-          - cel:
-              expression: >-
-                "cpuClasses" in device.attributes["topology-aware.nri.io"] &&
-                "powersave" in device.attributes["topology-aware.nri.io"].cpuClasses
+          deviceClassName: powersave.topology-aware.nri.io
           capacity:
             requests:
               cpu: "2"
-      config:
-      - opaque:
-          driver: topology-aware.nri.io
-          parameters:
-            apiVersion: config.nri/v1alpha1
-            kind: TopologyAwareClaimConfig
-            cpuClass: powersave
 ```
 
-The selector keeps the claim on nodes that can apply the class. The policy
-sets the class on the claimed CPUs when the kubelet prepares the claim. The
-pod can have any QoS class, because claimed CPUs are always exclusive. A
-config with a `requests` list sets the class only on the CPUs of those
-requests. When the claim is released, its CPUs get the `sharedPoolCPUClass`.
-The policy may fail to write a class setting to sysfs. It then logs the
-error. The claim still prepares.
+The chart creates the device classes when you install or upgrade it. A class
+added later through the `TopologyAwarePolicy` custom resource has no
+`DeviceClass`. Write one in the form that the chart uses. This one is for the
+class `eco`:
+
+```yaml
+apiVersion: resource.k8s.io/v1
+kind: DeviceClass
+metadata:
+  name: eco.topology-aware.nri.io
+spec:
+  selectors:
+    - cel:
+        expression: >-
+          device.driver == "topology-aware.nri.io" &&
+          "cpuClasses" in device.attributes["topology-aware.nri.io"] &&
+          "eco" in device.attributes["topology-aware.nri.io"].cpuClasses
+  config:
+    - opaque:
+        driver: topology-aware.nri.io
+        parameters:
+          apiVersion: config.nri/v1alpha1
+          kind: TopologyAwareClaimConfig
+          cpuClass: eco
+```
+
+The device class selector keeps the claim on nodes that can apply the class.
+The policy sets the class on the claimed CPUs when the kubelet prepares the
+claim. The pod can have any QoS class, because claimed CPUs are always
+exclusive. A config with a `requests` list sets the class only on the CPUs of
+those requests. When the claim is released, its CPUs get the
+`sharedPoolCPUClass`. Without a `sharedPoolCPUClass`, the CPUs keep the claim's
+class, as the exclusive CPUs of a container do. The policy may fail to write a
+class setting to sysfs.
+It then logs the error. The claim still prepares.
 
 A request without `cpuClass` gets the `defaultExclusiveCPUClass`, as a
 Guaranteed container without the `cpu-class` annotation does. The policy does
