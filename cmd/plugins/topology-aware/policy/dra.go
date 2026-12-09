@@ -924,16 +924,22 @@ func (p *policy) claimCPUClasses(reqs []draRequest, results []resourceapi.Device
 }
 
 // useClaimClasses sets each claim result's CPU class on the result's CPUs.
+// A result without a class gets claimDefaultClass().
 func (p *policy) useClaimClasses(uid string, c *claim) {
 	if p.cpuClasses == nil {
 		return
 	}
-	for i, class := range c.classes {
-		if class == "" {
+	defaultClass := claimDefaultClass()
+	for i, cpus := range c.results {
+		class := defaultClass
+		if c.classes != nil && c.classes[i] != "" {
+			class = c.classes[i]
+		}
+		if class == "" || cpus.IsEmpty() {
 			continue
 		}
-		if err := p.cpuClasses.UseClass(class, c.results[i]); err != nil {
-			log.Errorf("DRA claim %s: failed to set CPU class %q on CPUs %s: %v", uid, class, c.results[i], err)
+		if err := p.cpuClasses.UseClass(class, cpus); err != nil {
+			log.Errorf("DRA claim %s: failed to set CPU class %q on CPUs %s: %v", uid, class, cpus, err)
 		}
 	}
 }

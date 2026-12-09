@@ -1917,6 +1917,14 @@ requests. When the claim is released, its CPUs get the `sharedPoolCPUClass`.
 The policy may fail to write a class setting to sysfs. It then logs the
 error. The claim still prepares.
 
+A request without `cpuClass` gets the `defaultExclusiveCPUClass`, as a
+Guaranteed container without the `cpu-class` annotation does. The policy does
+not save the default class with the claim. After a reconfiguration, claims
+without a class get the new default. So a reconfiguration may change or remove
+the default class while claims use it. If a claim may not use the default
+class, requests without `cpuClass` get no class. The policy logs this at start
+and on each reconfiguration.
+
 Preparing fails in these cases. The pod events say why.
 
 - No class in `cpuClasses` has the name.
