@@ -25,13 +25,23 @@ results prints a table of the bench results in run/llm-results/ (or in the
 FILEs). The steps of llm-share save each bench there with the context it
 ran in: the model, the access, the latency setup (off, local or far, with
 the link level), the pool directory with its page size, and the setup.
+
+The step runner measures the device memory around a bench with
+measure_start and measure_stop: the idle latency from a CPU of socket 0 to
+the first node of the device memory with mlc, just before the bench, and
+the bandwidth of each socket's memory with pcm-memory during the bench.
+Each tool runs only if it is in PATH. mlc does not run during the bench,
+because the buffer that it builds slowed the readers down.
 """
 import glob
 import json
 import os
 import re
+import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 
 import common as c
@@ -44,6 +54,15 @@ NRI_SRC = os.environ.get("NRI_PLUGINS_SRC") or os.path.normpath(os.path.join(c.D
 NUMA_PLACE = os.path.join(NRI_SRC, "scripts", "testing", "fake-cxl-pool", "bin", "cxl-numa-place")
 LATENCY = os.path.join(c.BIN_DIR, "latency.sh")
 MEM_FIELDS = ("Rss", "Pss", "Shared_Clean", "Shared_Dirty", "Private_Clean", "Private_Dirty", "ShmemPmdMapped")
+NODE_SYS = "/sys/devices/system/node"
+CPU_SYS = "/sys/devices/system/cpu"
+# The buffer of mlc's pointer chase in KiB: larger than the L3 of a socket,
+# so that the chase reads memory. Most of mlc's run time is spent building
+# the buffer, so the chase itself is short: MLC_MILLIONS million loads.
+MLC_BUFFER_KIB = 1000000
+MLC_MILLIONS = 2
+MLC_TIMEOUT = 120    # seconds that mlc may run
+PCM_READY = 30       # seconds that pcm-memory may take to print its first sample
 
 
 def qemu_pid(vmdir):
@@ -283,12 +302,169 @@ def latency_status(state):
     return p.stdout.decode(errors="replace").rstrip("\n")
 
 
-def save_bench(state, bench, access):
+def list_numbers(text):
+    """Return the numbers of a list like "0-3,8" as a list of ints."""
+    out = []
+    for item in text.strip().split(","):
+        if "-" in item:
+            a, b = item.split("-", 1)
+            out += list(range(int(a), int(b) + 1))
+        elif item:
+            out.append(int(item))
+    return out
+
+
+def node_package(node):
+    """Return the package (socket) of the CPUs of NUMA node NODE, or None for a node without CPUs."""
+    try:
+        cpus = list_numbers(open(os.path.join(NODE_SYS, "node%d" % node, "cpulist")).read())
+        return int(open(os.path.join(CPU_SYS, "cpu%d" % cpus[0], "topology", "physical_package_id")).read()) if cpus else None
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def latency_cpu():
+    """Return the highest-numbered CPU of package 0, or None if the topology is not readable."""
+    best = None
+    for path in glob.glob(os.path.join(CPU_SYS, "cpu[0-9]*", "topology", "physical_package_id")):
+        try:
+            if int(open(path).read()) == 0:
+                cpu = int(re.search(r"cpu(\d+)/topology", path).group(1))
+                best = cpu if best is None else max(best, cpu)
+        except (OSError, ValueError):
+            continue
+    return best
+
+
+def device_node(state):
+    """Return the first NUMA node of the memory policy of the pool tmpfs of STATE, or None without a policy."""
+    m = re.match(r"[a-z_]+:(\d+)", pool_mount(state).get("mpol") or "")
+    return int(m.group(1)) if m else None
+
+
+def measure_start(state):
+    """Measure the device memory of STATE before a bench and start the measurement during it; return the handle, or None.
+
+    It returns None without both tools or without sudo. With mlc, it runs
+    one pointer chase (--idle_latency) from the highest CPU of package 0 to
+    the first node of the device memory, and waits for its result. With
+    pcm-memory, it starts one sample per second and returns once the first
+    sample is out, so the samples cover the whole bench. Both run with
+    sudo, after the msr module is loaded.
+    """
+    mlc, pcm = shutil.which("mlc"), shutil.which("pcm-memory")
+    if not (mlc or pcm) or subprocess.run(["sudo", "-n", "true"], stdout=subprocess.DEVNULL,
+                                          stderr=subprocess.DEVNULL).returncode != 0:
+        return None
+    subprocess.run(["sudo", "-n", "modprobe", "msr"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    m = {"node": device_node(state), "cpu": latency_cpu(), "tools": []}
+    m["socket"] = None if m["node"] is None else node_package(m["node"])
+    if mlc and m["node"] is not None and m["cpu"] is not None:
+        try:
+            p = subprocess.run(["sudo", "-n", mlc, "--idle_latency", "-c%d" % m["cpu"], "-j%d" % m["node"],
+                                "-b%d" % MLC_BUFFER_KIB, "-x%d" % MLC_MILLIONS], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=MLC_TIMEOUT)
+            m["latencyNs"] = mlc_latency(p.stdout.decode(errors="replace"))
+        except subprocess.TimeoutExpired:
+            m["latencyNs"] = None
+        if m["latencyNs"] is not None:
+            m["tools"].append("mlc")
+    if pcm:
+        # PCM_KEEP_NMI_WATCHDOG: pcm-memory reads uncore counters only, so
+        # it leaves the NMI watchdog alone.
+        proc = subprocess.Popen(["sudo", "-n", "env", "PCM_KEEP_NMI_WATCHDOG=1", pcm, "1", "-nc", "-silent", "--nocxl"],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        m["pcm"], m["pcmText"], m["pcmReady"] = proc, [], threading.Event()
+
+        def read():
+            for line in iter(proc.stdout.readline, b""):
+                line = line.decode(errors="replace")
+                m["pcmText"].append(line)
+                if "System Memory Throughput" in line:
+                    m["pcmReady"].set()
+            m["pcmReady"].set()
+        m["pcmReader"] = threading.Thread(target=read, daemon=True)
+        m["pcmReader"].start()
+        m["pcmReady"].wait(PCM_READY)
+    m["t0"] = time.time()
+    return m
+
+
+def pcm_samples(text):
+    """Return the samples of pcm-memory output TEXT: a list of {socket: (read MB/s, write MB/s)}, one per interval."""
+    samples, cur = [], {}
+    for line in text.splitlines():
+        for skt, kind, val in re.findall(r"SKT\s*(\d+)\s*Mem\s*(Read|Write)\s*\(MB/s\)\s*:\s*([0-9.]+)", line):
+            r, w = cur.get(int(skt), (None, None))
+            cur[int(skt)] = (float(val), w) if kind == "Read" else (r, float(val))
+        if "System Memory Throughput" in line and cur and all(None not in v for v in cur.values()):
+            samples.append(cur)
+            cur = {}
+    return samples
+
+
+def mlc_latency(text):
+    """Return the latency in ns of the mlc --idle_latency output TEXT, or None."""
+    m = re.search(r"\(\s*([0-9.]+)\s*ns\)", text)
+    return float(m.group(1)) if m else None
+
+
+def measure_stop(m):
+    """Stop the measurement M of measure_start and return the line "measure: JSON" with its values.
+
+    The JSON has the node, socket and CPU of the measurement, latencyNs (the
+    idle latency before the bench), the mean and the highest read and write
+    bandwidth per socket in GB/s during the bench (readGBs, readMaxGBs,
+    writeGBs, writeMaxGBs), the number of samples, the seconds of the bench
+    and the tools that gave a value.
+    """
+    out = {k: m.get(k) for k in ("node", "socket", "cpu", "latencyNs")}
+    out["tools"] = list(m["tools"])
+    out["seconds"] = round(time.time() - m["t0"], 1)
+    if "pcm" in m:
+        try:
+            m["pcm"].send_signal(signal.SIGINT)   # sudo passes it on to pcm-memory
+            m["pcm"].wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            m["pcm"].kill()
+            m["pcm"].wait()
+        m["pcmReader"].join(timeout=10)
+        samples = pcm_samples("".join(m["pcmText"]))
+        # The first sample ends when the bench starts, and the last one is
+        # cut short (pcm-memory prints it again at the stop).
+        use = samples[1:-1] if len(samples) > 2 else samples[-1:]
+        if use:
+            out["tools"].append("pcm-memory")
+            out["samples"] = len(use)
+            for key, i in (("read", 0), ("write", 1)):
+                out[key + "GBs"] = {str(k): round(sum(x[k][i] for x in use) / len(use) / 1000, 2) for k in sorted(use[0])}
+                out[key + "MaxGBs"] = {str(k): round(max(x[k][i] for x in use) / 1000, 2) for k in sorted(use[0])}
+    return "measure: " + json.dumps(out, sort_keys=True)
+
+
+def measure_words(meas):
+    """Return the line of a step for the measurement MEAS (the JSON of measure_stop), or None if no tool gave a value."""
+    if not meas or not meas.get("tools"):
+        return None
+    parts = []
+    if meas.get("latencyNs") is not None:
+        parts.append("node %d idle %.0f ns" % (meas["node"], meas["latencyNs"]))
+    reads, peaks = meas.get("readGBs") or {}, meas.get("readMaxGBs") or {}
+    skt = meas.get("socket")
+    if skt is not None and str(skt) in reads:
+        parts.append("s%d read %.0f GB/s (max %.0f)" % (skt, reads[str(skt)], peaks.get(str(skt), 0)))
+    elif reads:
+        parts.append("read GB/s " + " ".join("s%s %.0f" % (k, v) for k, v in sorted(reads.items())))
+    return "; ".join(parts) or None
+
+
+def save_bench(state, bench, access, measure=None):
     """Save the BENCH result of the readers of ACCESS with its context to a file in RESULTS_DIR and return the file's path.
 
     The context is the model, the access, the latency setup with its
     link level and status, the mount of the pool directory, how much of
-    llm0 the qemus map in 2 MiB pages, and the setup.
+    llm0 the qemus map in 2 MiB pages, the measurement MEASURE of the
+    device memory (if any), and the setup.
     """
     vms = {vm: {"mapping": file_mapping(pid, state.get("POOL_DEVICE_DATA") or "") if pid else {}}
            for vm, pid in ((vm, qemu_pid(state.get(key) or "")) for vm, key in VMS)}
@@ -297,6 +473,8 @@ def save_bench(state, bench, access):
            "latencyStatus": latency_status(state),
            "pool": dict(pool_mount(state), mappings={vm: v["mapping"] for vm, v in vms.items()}, pmdShare=pmd_share(vms)),
            "setup": state.get("SETUP_OUTPUT_DIR"), "saved": time.time()}
+    if measure:
+        rec["measure"] = measure
     os.makedirs(RESULTS_DIR, exist_ok=True)
     name = "%s-%s-latency-%s%s-%s-%s.json" % (time.strftime("%Y%m%d-%H%M%S"), rec["model"], rec["latency"],
                                               "" if rec["latencyLink"] == "off" else "-link" + rec["latencyLink"], access, bench.get("mode"))

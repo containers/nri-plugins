@@ -859,6 +859,32 @@ def llm_test():
     opts = llm.mount_options("rw,mpol=bind:2-3,huge=within_size")
     expect("mount_options mpol bind", opts.get("mpol") == "bind:2-3" and opts.get("huge") == "within_size", str(opts))
     expect("mount_options no mpol", "mpol" not in llm.mount_options("rw,huge=within_size,size=1024k"))
+    # pcm-memory -nc -silent: one block per interval, ended by the system throughput.
+    block = ("|-- SKT  0 Mem Read (MB/s) :   %s --||-- SKT  1 Mem Read (MB/s) :   %s --|\n"
+             "|-- SKT  0 Mem Write(MB/s) :   232.42 --||-- SKT  1 Mem Write(MB/s) :   229.36 --|\n"
+             "            |--               System Memory Throughput(MB/s):       1054.56                --|\n")
+    got = llm.pcm_samples(block % ("327.43", "265.34") + block % ("300.00", "24000.00") + "|-- SKT  0 Mem Read (MB/s) :   1.00")
+    expect("pcm_samples", got == [{0: (327.43, 232.42), 1: (265.34, 229.36)}, {0: (300.0, 232.42), 1: (24000.0, 229.36)}], str(got))
+    got = llm.mlc_latency("Using buffer size of 976.562MiB\nEach iteration took 1137.3 base frequency clocks (\t473.9\tns)\n")
+    expect("mlc_latency", got == 473.9, str(got))
+    expect("mlc_latency none", llm.mlc_latency("mlc: cannot open /dev/cpu/0/msr") is None)
+    meas = {"node": 2, "socket": 1, "latencyNs": 495.4, "readGBs": {"0": 2.1, "1": 22.4}, "readMaxGBs": {"0": 3.0, "1": 34.3},
+            "tools": ["mlc", "pcm-memory"]}
+    got = llm.measure_words(meas)
+    expect("measure_words both", got == "node 2 idle 495 ns; s1 read 22 GB/s (max 34)" and len(got) <= c.WIDTH - 3, got)
+    got = llm.measure_words(dict(meas, latencyNs=None, tools=["pcm-memory"]))
+    expect("measure_words pcm-memory only", got == "s1 read 22 GB/s (max 34)", got)
+    got = llm.measure_words(dict(meas, readGBs={}, readMaxGBs={}, tools=["mlc"]))
+    expect("measure_words mlc only", got == "node 2 idle 495 ns", got)
+    expect("measure_words nothing", llm.measure_words(dict(meas, tools=[])) is None)
+    expect("measure_words no measurement", llm.measure_words(None) is None)
+    got = steps.measure_json("reader-0 TTFT 1 ms\nmeasure: " + json.dumps(meas) + "\n")
+    expect("measure_json", got == meas, str(got))
+    expect("measure_json none", steps.measure_json("reader-0 TTFT 1 ms\nmeasure: {broken\n") is None)
+    got = [st.measure for st in steps.steps("llm-share", "0xc1ae0001", access="direct")]
+    expect("llm-share direct measures M8 only", [i + 1 for i, x in enumerate(got) if x] == [8], str(got))
+    got = [st.measure for st in steps.steps("llm-share", "0xc1ae0001", access="cached")]
+    expect("llm-share cached measures M13 only", [i + 1 for i, x in enumerate(got) if x] == [13], str(got))
     rec = {"model": "qwen3-0.6b", "latency": "off", "access": "direct", "bench": res, "pool": {"huge": "within_size", "pmdShare": 0.991}}
     rows = llm.result_rows(rec)
     expect("result_rows", [r[6] for r in rows] == ["r-tool", "r-text"] and rows[0][2:4] == ["within_size", "99%"]

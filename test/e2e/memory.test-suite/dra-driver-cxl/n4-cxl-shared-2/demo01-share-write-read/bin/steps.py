@@ -7,14 +7,16 @@ Each step prints its caption and its command as typed, and waits for a
 key (Enter runs, s skips, z zooms, q quits). Then it runs the command in
 VM2 (in /root/demo, with the kubeconfig of the demo namespace). A step
 that looks at the host (llm-share) runs the command on the host, with bin/
-in PATH. The step prints a result of one to four lines and how long it
-took. "N" runs step N, "N-" runs the steps from N on, "N-M" runs the steps
-N to M, and no argument runs all steps. The runner refuses any other
-argument with a message. "--auto" runs the selected steps with short
-pauses (DEMO_AUTO_PAUSE seconds, default 2) and prints the timings. The
-full output of every step goes to run/steps.log and the timings of --auto
-go to run/timings.txt. run/step.env names the step that ran last and when
-it started (demo truth dumps the logs since then).
+in PATH. The step prints a result of one to five lines and how long it
+took. The llm-share bench of all readers at once with direct access also
+measures the device memory on the host (llm.measure_start), if mlc or
+pcm-memory is in PATH. "N" runs step N, "N-" runs the steps from N on,
+"N-M" runs the steps N to M, and no argument runs all steps. The runner
+refuses any other argument with a message. "--auto" runs the selected
+steps with short pauses (DEMO_AUTO_PAUSE seconds, default 2) and prints
+the timings. The full output of every step goes to run/steps.log and the
+timings of --auto go to run/timings.txt. run/step.env names the step that
+ran last and when it started (demo truth dumps the logs since then).
 """
 import json
 import os
@@ -33,7 +35,7 @@ FLAGS = ("--auto", "--no-color", "--color")   # the arguments after the case tha
 
 
 class Step:
-    def __init__(self, caption, command, check=None, expect_fail=False, rows=3, host=False, timeout=300):
+    def __init__(self, caption, command, check=None, expect_fail=False, rows=3, host=False, timeout=300, measure=False):
         self.caption = caption
         self.command = command
         self.check = check
@@ -41,6 +43,7 @@ class Step:
         self.rows = rows         # the terminal rows of the result
         self.host = host         # the command runs on the host, not in VM2
         self.timeout = timeout   # the time limit of the command in seconds
+        self.measure = measure   # measure the device memory while the command runs (llm.measure_start)
 
 
 def steps(case, serial, fstype="ext4", access="direct", repeat=3):
@@ -169,7 +172,8 @@ def llm_steps(S, access, repeat):
         Step("each reader alone: time to first token, per token (%s)" % access,
              bench % "single", check_bench(access), rows=4, timeout=1800),
         Step("all readers at once (%s)" % access,
-             bench % "simultaneous", check_bench(access), rows=4, timeout=1800),
+             bench % "simultaneous", check_bench(access), rows=5 if access == "direct" else 4, timeout=1800,
+             measure=access == "direct"),
         Step(LLM_MEM_CAPTIONS[access], "demo llm mem %s" % access, check_mem, rows=4, host=True),
         Step("the readers start again with %s" % LLM_ACCESS_WORDS[other],
              "kubectl delete -f %s/readers.yaml -f %s/model-%s.yaml && kubectl apply -f %s/model-%s.yaml -f %s/readers.yaml"
@@ -177,7 +181,8 @@ def llm_steps(S, access, repeat):
         Step("the client asks each reader again (%s)" % other,
              "kubectl exec client -- /demo/llm ask", check_answers, rows=3),
         Step("each reader alone (%s)" % other, bench % "single", check_bench(other), rows=4, timeout=1800),
-        Step("all readers at once (%s)" % other, bench % "simultaneous", check_bench(other), rows=4, timeout=1800),
+        Step("all readers at once (%s)" % other, bench % "simultaneous", check_bench(other), rows=5 if other == "direct" else 4,
+             timeout=1800, measure=other == "direct"),
         Step(LLM_MEM_CAPTIONS[other], "demo llm mem %s --since %s" % (other, access), check_mem, rows=4, host=True),
         Step("everything goes away", "kubectl delete -f %s/ --ignore-not-found" % case, check_gone_llm),
     ]
@@ -529,15 +534,28 @@ def bench_result(out):
 
 
 def check_bench(access):
-    """Return a check that returns a line per reader of a bench with ACCESS and saves the bench result in run/llm-results/."""
+    """Return a check that returns a line per reader of a bench with ACCESS, and a line of the measurement of the device memory if OUT has one, and saves the bench result in run/llm-results/."""
     def check(state, out, rc):
         res = bench_result(out)
         if res is None:
             return last_lines(out, 2)
-        llm.save_bench(state, res, access)
+        meas = measure_json(out)
+        llm.save_bench(state, res, access, measure=meas)
         rows = [l for l in out.splitlines() if l.split(" ", 1)[0] in LLM_READERS]
-        return rows + ["saved: demo llm results prints them all"]
+        words = llm.measure_words(meas)
+        return rows + ([words] if words else []) + ["saved: demo llm results prints them all"]
     return check
+
+
+def measure_json(out):
+    """Return the JSON of the "measure: " line of OUT, or None without such a line."""
+    for line in out.splitlines():
+        if line.startswith("measure: "):
+            try:
+                return json.loads(line[len("measure: "):])
+            except ValueError:
+                return None
+    return None
 
 
 def mem_json(out):
@@ -711,12 +729,16 @@ def run_step(state, case, n, step, auto, color, total):
             break
     t0 = time.time()
     mark_step("%s%d" % (step_letter(case), n), t0)
+    meas = llm.measure_start(state) if step.measure else None
+    t_start = time.time()
     if step.host:
         rc, out = run_host(step.command, step.timeout)
     else:
         script = "cd /root/demo && export KUBECONFIG=/root/demo/kubeconfig%s\n%s\n" % (host_tz(), step.command)
         rc, out = c.run_vm(state["VM2_DIR"], script, timeout=step.timeout)
-    t_cmd = time.time() - t0
+    t_cmd = time.time() - t_start
+    if meas:
+        out += "\n" + llm.measure_stop(meas)
     log("=== %s %s %s%d rc=%d %.1fs\n$ %s\n%s\n" % (time.strftime("%H:%M:%S"), case, step_letter(case), n, rc, t_cmd, step.command, out))
     try:
         result = step.check(state, out, rc) if step.check else last_lines(out, 2)
