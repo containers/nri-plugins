@@ -21,13 +21,15 @@
 #   - llm-share: llm0 (shared, persistent, 0xc1ae0001), sized for the model
 #     of DEMO_LLM_MODEL and cabled to all three VMs. It lives in
 #     $DEMO_POOL_DIR, a tmpfs of its own with 2 MiB pages spread over the
-#     memory nodes of the host (bin/pool-tmpfs.sh). Without sudo, setup
-#     uses /dev/shm. Setup removes the files first. With DEMO_LLM_MODEL_DIR,
-#     setup starts a model mirror (python3 -m http.server of that directory
-#     on 127.0.0.1:$LLM_MIRROR_PORT, 192.168.76.2 for the VMs). With
-#     DEMO_LLM_LATENCY=far or local, setup runs bin/latency.sh on: the VMs
-#     are pinned, and the pool directory is on the far socket or
-#     interleaved over the near socket's nodes.
+#     host's memory nodes (bin/pool-tmpfs.sh). Without sudo, setup uses
+#     /dev/shm. Setup removes the files first. With DEMO_LLM_MODEL_DIR,
+#     setup starts a model mirror. The mirror is python3 -m http.server of
+#     that directory on 127.0.0.1:$LLM_MIRROR_PORT (192.168.76.2 for the
+#     VMs). With DEMO_LLM_LATENCY=far or local, setup runs bin/latency.sh
+#     on. Then the VMs are pinned, and the pool directory is on the far
+#     socket or interleaved over the near socket's nodes. With far, setup
+#     can also make the far memory slower with a link level
+#     (DEMO_LLM_LATENCY_LINK).
 # - nri-dra-driver-cxl on every node of the three-node cluster (helm,
 #   DaemonSet). VM0 is the second worker, and pool A reaches VM1 and VM2
 #   only. The local demo sets sharedMemdevs: [<the serial of VM2's local
@@ -53,16 +55,25 @@
 # The test writes $DEMO_STATE_DIR/state.env for the views, steps, zooms and
 # truth dumps.
 #
-# Environment: DEMO_CASE (local, pool, pool-shared-fs, pool-fs, wizard or
-# llm-share), DEMO_FSTYPE (pool-fs: ext4, xfs or btrfs, default ext4),
-# DEMO_DIR (the demo directory), DEMO_STATE_DIR (default $DEMO_DIR/run);
-# llm-share: DEMO_LLM_MODEL (a model of LLM_MODELS, default qwen3.5-2b),
-# DEMO_LLM_MODEL_URL (where the writer fetches it, default its Hugging Face
-# URL), DEMO_LLM_MODEL_DIR (a host directory with the model file to serve
-# instead), DEMO_LLM_ACCESS (direct or cached: the first access of the
-# readers, for the steps), DEMO_LLM_LATENCY (off, local or far),
-# DEMO_LLM_REPEAT (bench repetitions, default 3), DEMO_POOL_DIR (the pool
-# directory, default /tmp/fake-cxl-pool-llm).
+# Environment:
+# - DEMO_CASE: local, pool, pool-shared-fs, pool-fs, wizard or llm-share.
+# - DEMO_FSTYPE: for pool-fs, ext4, xfs or btrfs (default ext4).
+# - DEMO_DIR: the demo directory.
+# - DEMO_STATE_DIR: the default is $DEMO_DIR/run.
+# For llm-share only:
+# - DEMO_LLM_MODEL: a model of LLM_MODELS (default qwen3.5-2b).
+# - DEMO_LLM_MODEL_URL: where the writer fetches the model (default its
+#   Hugging Face URL).
+# - DEMO_LLM_MODEL_DIR: a host directory with the model file to serve
+#   instead.
+# - DEMO_LLM_ACCESS: direct or cached. It is the readers' first access,
+#   for the steps.
+# - DEMO_LLM_LATENCY: off, local or far.
+# - DEMO_LLM_LATENCY_LINK: off, or a link level of bin/latency.sh. A
+#   level is the MHz of the far socket's uncore dies, and needs
+#   DEMO_LLM_LATENCY=far.
+# - DEMO_LLM_REPEAT: bench repetitions (default 3).
+# - DEMO_POOL_DIR: the pool directory (default /tmp/fake-cxl-pool-llm).
 
 [ -n "${DEMO_DIR:-}" ] || skip-test "run by bin/demo setup"
 
@@ -110,6 +121,7 @@ VM1_LOCAL_SERIAL=""
 DEMO_LLM_MODEL="${DEMO_LLM_MODEL:-qwen3.5-2b}"
 DEMO_LLM_ACCESS="${DEMO_LLM_ACCESS:-direct}"
 DEMO_LLM_LATENCY="${DEMO_LLM_LATENCY:-off}"
+DEMO_LLM_LATENCY_LINK="${DEMO_LLM_LATENCY_LINK:-off}"
 DEMO_LLM_REPEAT="${DEMO_LLM_REPEAT:-3}"
 DEMO_POOL_DIR="${DEMO_POOL_DIR:-/tmp/fake-cxl-pool-llm}"
 # The pool tmpfs that setup mounts without the latency setup. It is ""
@@ -159,6 +171,9 @@ if [ "$DEMO_CASE" == llm-share ]; then
     latency=$(llm-latency-name "$DEMO_LLM_LATENCY") ||
         error "DEMO_LLM_LATENCY is $DEMO_LLM_LATENCY: llm-share takes off, local or far"
     DEMO_LLM_LATENCY="$latency"
+    [[ "$DEMO_LLM_LATENCY_LINK" =~ ^(off|[0-9]+)$ ]] || error "DEMO_LLM_LATENCY_LINK is $DEMO_LLM_LATENCY_LINK: llm-share takes off or a link level of latency.sh"
+    [ "$DEMO_LLM_LATENCY_LINK" == off ] || [ "$DEMO_LLM_LATENCY" == far ] ||
+        error "DEMO_LLM_LATENCY_LINK=$DEMO_LLM_LATENCY_LINK needs DEMO_LLM_LATENCY=far (the local setup sets no link level)"
     [[ "$DEMO_LLM_REPEAT" =~ ^[1-9][0-9]*$ ]] || error "DEMO_LLM_REPEAT is $DEMO_LLM_REPEAT: a number of repetitions"
 fi
 wizard-format() {
@@ -289,7 +304,7 @@ llm-pool-dir() {
         # pinned. Run it before the server creates the files of llm0 in the
         # pool directory.
         LLM_LATENCY_ON=1
-        host-command "DEMO_VM_DIRS=$(printf %q "$VM0 $VM1 $VM2") DEMO_POOL_DIR=$(printf %q "$DEMO_POOL_DIR") DEMO_STATE_DIR=$(printf %q "$DEMO_STATE_DIR") $(printf %q "$DEMO_DIR/bin/latency.sh") on $DEMO_LLM_LATENCY" ||
+        host-command "DEMO_VM_DIRS=$(printf %q "$VM0 $VM1 $VM2") DEMO_POOL_DIR=$(printf %q "$DEMO_POOL_DIR") DEMO_STATE_DIR=$(printf %q "$DEMO_STATE_DIR") DEMO_LLM_LATENCY_LINK=$(printf %q "$DEMO_LLM_LATENCY_LINK") $(printf %q "$DEMO_DIR/bin/latency.sh") on $DEMO_LLM_LATENCY" ||
             command-error "latency.sh on failed: the end of this setup runs latency.sh off (demo latency off does it by hand)"
     elif sudo -n true 2>/dev/null; then
         if [ -n "$(ls -A "$DEMO_POOL_DIR" 2>/dev/null)" ] || mountpoint -q "$DEMO_POOL_DIR" 2>/dev/null; then
@@ -628,7 +643,7 @@ rm -f "$DEMO_STATE_DIR/step.env"   # the last step of an earlier demo
     if [ "$DEMO_CASE" == llm-share ]; then
         for kv in "VM0_DIR=$VM0" "VM0_NODE=$POOL_VM0_NAME" "DEMO_POOL_DIR=$DEMO_POOL_DIR" "POOL_TMPFS=$POOL_TMPFS" \
                   "DEMO_LLM_MODEL=$DEMO_LLM_MODEL" "DEMO_LLM_ACCESS=$DEMO_LLM_ACCESS" "DEMO_LLM_LATENCY=$DEMO_LLM_LATENCY" \
-                  "DEMO_LLM_REPEAT=$DEMO_LLM_REPEAT" "LLM_MODEL_FILE=$LLM_FILE" "LLM_MODEL_SIZE=$LLM_SIZE" \
+                  "DEMO_LLM_LATENCY_LINK=$DEMO_LLM_LATENCY_LINK" "DEMO_LLM_REPEAT=$DEMO_LLM_REPEAT" "LLM_MODEL_FILE=$LLM_FILE" "LLM_MODEL_SIZE=$LLM_SIZE" \
                   "LLM_MODEL_URL=$LLM_URL" "LLM_DEVICE_SIZE=$LLM_DEVICE_SIZE" "LLM_MIRROR_PID=$LLM_MIRROR_PID"; do
             printf '%s=%q\n' "${kv%%=*}" "${kv#*=}"
         done

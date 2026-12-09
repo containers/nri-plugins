@@ -524,6 +524,7 @@ The options are environment variables of `demo setup llm-share`:
 | `DEMO_LLM_MODEL_URL` | the Hugging Face URL | where the writer fetches the model. It wins over `DEMO_LLM_MODEL_DIR` |
 | `DEMO_LLM_ACCESS` | `direct` | the first access, `direct` or `cached`. M10 switches to the other one |
 | `DEMO_LLM_LATENCY` | `off` | the [latency setup](#the-latency-variant): `off`, `local` or `far` |
+| `DEMO_LLM_LATENCY_LINK` | `off` | with `far`, the [link level](#link-levels) of the device memory: `1600`, `800` or `400` |
 | `DEMO_LLM_REPEAT` | `3` | the number of requests per reader in a benchmark. You can also set it for one step: `DEMO_LLM_REPEAT=5 demo llm-share 7` |
 | `DEMO_POOL_DIR` | `/tmp/fake-cxl-pool-llm` | the pool directory, which must be empty or missing |
 
@@ -557,6 +558,7 @@ each latency setup:
 DEMO_LLM_LATENCY=off   demo setup llm-share; demo llm-share --auto; demo teardown
 DEMO_LLM_LATENCY=local demo setup llm-share; demo llm-share --auto; demo teardown
 DEMO_LLM_LATENCY=far   demo setup llm-share; demo llm-share --auto; demo teardown
+DEMO_LLM_LATENCY=far DEMO_LLM_LATENCY_LINK=800 demo setup llm-share; demo llm-share --auto; demo teardown
 demo llm results
 ```
 
@@ -568,14 +570,15 @@ demo llm results
 Real CXL memory is slower than the DRAM next to the CPU, but the demo's
 VMs read the pool memory at the speed of host memory. The latency
 variant makes the pool memory slower. On a host with two sockets, it
-puts the device memory on the other socket. `DEMO_LLM_LATENCY` chooses
+puts the device memory on the other socket. It can also make the way to
+that memory slower, like a slower CXL link. `DEMO_LLM_LATENCY` chooses
 the setup:
 
 | setup | the VMs | the memory of `llm0` |
 |:------|:--------|:---------------------|
 | `off` (default) | not pinned | spread over all memory nodes of the host. On two sockets about half of it is on the other socket |
 | `local` | pinned to the CPUs of socket 0, with their memory moved to its nodes | spread over the nodes of socket 0 |
-| `far` | as `local` | on the nodes of socket 1 only |
+| `far` | as `local` | on the nodes of socket 1 only, with the link level of `DEMO_LLM_LATENCY_LINK` if set |
 
 These are the runs to compare:
 
@@ -586,6 +589,8 @@ These are the runs to compare:
 - `local` and `far` differ in one thing for the VMs: where the device
   memory is. The difference between their results is the cost of the
   distance to the device.
+- `far` with and without a link level differ in the speed of the way to
+  the device memory. The VMs' own memory has the same speed in both.
 - `off` is the host as the e2e framework leaves it, and it is not a
   local setup. Comparing `off` and `local` shows the effect of pinning
   and placement.
@@ -595,7 +600,7 @@ These are the runs to compare:
 the chosen setup after it resets the VMs and before the pool server
 makes the device files. Teardown, or a failed setup, runs `latency.sh
 off`. You can also run the script by hand with `demo latency
-on [far|local]|off|status`, but it refuses `on` while the demo is
+on [far|local]|off|status|links`, but it refuses `on` while the demo is
 set up. Before the script changes a value, it saves the value in
 `run/latency.state`. These are the changes:
 
@@ -607,6 +612,7 @@ set up. Before the script changes a value, it saves the value in
 | every thread of each demo VM's qemu | pinned to the CPUs of socket 0 |
 | the memory of each demo VM's qemu | moved to the nodes of socket 0 |
 | the pool directory | a tmpfs with `huge=within_size` and `mpol=bind:<nodes of socket 1>` (`far`) or `mpol=interleave:<nodes of socket 0>` (`local`) |
+| the uncore frequency of socket 1 (`far` with `DEMO_LLM_LATENCY_LINK`) | min and max of every uncore die of socket 1 pinned to the frequency of the level |
 
 `off` writes every saved value back. An `on` that fails or gets SIGINT,
 SIGTERM or SIGHUP does the same for the values that it had already
@@ -616,13 +622,33 @@ starts counting again from zero.
 `far` needs two sockets, and `local` needs only socket 0. Each socket
 needs NUMA nodes that have both CPUs and memory. `latency.sh` also
 needs sudo without a password, `taskset`, `migratepages` (numactl),
-`findmnt`, `mountpoint` and `flock`. On a host with one socket,
-`latency.sh on far` stops and says why. The script never touches
+`findmnt`, `mountpoint` and `flock`. A link level also needs the uncore
+dies of socket 1 in `/sys/devices/system/cpu/intel_uncore_frequency`
+(the `intel_uncore_frequency_tpmi` driver of Xeon 6). On a host with one
+socket, `latency.sh on far` stops and says why. The script never touches
 VMs that are not part of the demo, but big VMs add noise, so stop them
 anyway.
 
 `demo latency status` shows the topology, the settings, the VMs and their
 memory and the placement of the device files.
+
+### Link levels
+
+A link level slows down the reads from socket 0 to socket 1's memory,
+and only these reads, like a slower CXL link to the device. Link level
+F pins the uncore frequency of every uncore die of socket 1 to F MHz:
+`latency.sh` sets the min and the max limit of each die to F. This
+covers both kinds of die on a Xeon 6. The compute dies hold the caches
+and the memory controllers, and the IO dies hold the UPI links to the
+other socket. A read from socket 0 of socket 1's memory crosses both,
+so a lower F makes it slower. The hardware does not run a compute die
+below 800 MHz, so at level `400` only the IO dies run at 400 MHz and
+the compute dies run at 800 MHz. A read of the VMs' own memory on socket
+0 crosses no die of socket 1, so it keeps its speed. No process runs for
+a link level.
+
+`demo latency links` lists the levels. `demo latency status` shows the
+limits and the current frequency of every uncore die.
 
 ## Look inside
 
@@ -879,7 +905,7 @@ tool call of a few dozen tokens. For such an answer, TPOT is the
 server's own figure, because the tool-call parser streams the answer in
 only a few pieces. For other answers, the client computes TPOT as (last piece minus first piece) / (tokens - 1).
 `demo llm results` merges the saved benchmarks into one table. The table
-has the model, the latency setup (`off`, `local` or `far`),
+has the model, the latency setup (`off`, `local`, `far` or `far+link800`),
 the `huge=` option of the pool tmpfs, the share of `llm0` in 2 MiB
 pages, the access and the mode.
 
@@ -1000,8 +1026,8 @@ data out.
   the VM's `test00-up`, which allows huge pages in its Vagrantfile, and
   restart the VM.
 - `latency.sh on` refuses: its message says why, for example one socket,
-  no sudo, a pool directory that is not empty, or the latency setup
-  already on.
+  no sudo, a link level without the uncore driver, a pool directory that
+  is not empty, or the latency setup already on.
 - A VM has CXL devices left, or the cluster is broken after a failed
   teardown: run that VM's `test00-up`, which restarts a VM that has CXL
   devices. Restarting VM2 makes the API server unavailable for a while.
