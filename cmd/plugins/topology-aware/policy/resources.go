@@ -1104,6 +1104,14 @@ func (cs *supply) GetScore(req Request) Score {
 		// if we don't want isolated or there is not enough, calculate sliceable capacity
 		if !cr.isolate || score.isolated < 0 {
 			score.shared -= 1000 * full
+			// Slicing keeps whole CPUs in each child pool for its shared
+			// allocations. So a pool can have fewer sliceable CPUs than its
+			// free capacity shows.
+			if full > 0 && score.shared >= 0 {
+				if cpus, err := cs.SliceableCPUs(); err != nil || cpus.Size() < full {
+					score.shared = 1000 * (cpus.Size() - full)
+				}
+			}
 		}
 
 		// calculate fractional capacity
