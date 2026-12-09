@@ -61,6 +61,15 @@ func (p *policy) checkClaimClass(name string) error {
 	return nil
 }
 
+// claimDefaultClass returns the CPU class of a DRA claim result without a
+// class. It is defaultExclusiveCPUClass, or "" if a claim may not use it.
+func (p *policy) claimDefaultClass() string {
+	if opt.DefaultExclusiveCpuClass == "" || p.checkClaimClass(opt.DefaultExclusiveCpuClass) != nil {
+		return ""
+	}
+	return opt.DefaultExclusiveCpuClass
+}
+
 func (p *policy) setReservedPoolCpuClass() {
 	if p.cpuClasses == nil {
 		return

@@ -627,6 +627,10 @@ func (p *policy) initialize() error {
 		if owner.DRAEnabled() && !owner.DRAListAttributesSupported() && len(draCPUClasses()) > 0 {
 			log.Warnf("the API server does not accept DRA list attributes: claims for CPU classes cannot be scheduled on this node")
 		}
+		if owner.DRAEnabled() && opt.DefaultExclusiveCpuClass != "" && p.claimDefaultClass() == "" {
+			log.Infof("DRA claims do not get defaultExclusiveCPUClass %q: a claim may not use it",
+				opt.DefaultExclusiveCpuClass)
+		}
 	}
 
 	if _, err := irq.SetAllowedInterrupts(opt.ControllableInterrupts); err != nil {
