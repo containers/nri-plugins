@@ -32,6 +32,7 @@ import (
 
 	system "github.com/containers/nri-plugins/pkg/sysfs"
 	"github.com/containers/nri-plugins/pkg/testutils"
+	harness "github.com/containers/nri-plugins/pkg/testutils/e2eish"
 )
 
 func findNodeWithName(name string, nodes []Node) Node {
@@ -678,5 +679,36 @@ func TestUnlimitedBurstablePlacement(t *testing.T) {
 				t.Errorf("expected best pool %q*, got %s", tc.expected, name)
 			}
 		})
+	}
+}
+
+// TestFullCPUsFitSliceableCPUs checks that a container with whole CPUs goes to
+// a pool that can slice them. Each NUMA node in socket 0 has a 500m container.
+// Slicing keeps a whole CPU for each one. So socket 0 has 7000m free CPU but
+// only 6 sliceable CPUs.
+func TestFullCPUsFitSliceableCPUs(t *testing.T) {
+	// The n4c16 e2e VM: 2 sockets with 2 NUMA nodes of 4 CPUs each.
+	n4c16 := harness.Topology{{Mem: "2G", Cores: 2, Nodes: 2, Packages: 2}}
+	p, _ := draTestPolicy(t, harness.NewMachine(t, n4c16, harness.Host{}), draTestConfig("", "cpuset:15"))
+
+	for _, s := range []struct{ id, pool string }{{"s0", "NUMA node #0"}, {"s1", "NUMA node #1"}} {
+		grant, err := p.allocatePool(draTestContainer(s.id, corev1.PodQOSGuaranteed, "500m"), s.pool)
+		if err != nil {
+			t.Fatalf("failed to allocate container %s: %v", s.id, err)
+		}
+		if pool := grant.GetCPUNode().Name(); pool != s.pool {
+			t.Fatalf("container %s is in pool %s, expected %s", s.id, pool, s.pool)
+		}
+	}
+
+	grant, err := p.allocatePool(draTestContainer("c", corev1.PodQOSGuaranteed, "7"), "")
+	if err != nil {
+		t.Fatalf("failed to allocate: %v", err)
+	}
+	if pool := grant.GetCPUNode().Name(); pool != "socket #1" {
+		t.Errorf("container is in pool %s, expected socket #1", pool)
+	}
+	if cpus := grant.ExclusiveCPUs(); cpus.Size() != 7 {
+		t.Errorf("container got exclusive CPUs %s, expected 7", cpus)
 	}
 }
