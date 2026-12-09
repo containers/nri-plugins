@@ -1925,6 +1925,14 @@ the default class while claims use it. If a claim may not use the default
 class, requests without `cpuClass` get no class. The policy logs this at start
 and on each reconfiguration.
 
+A reconfiguration fails if it removes a class that a claim holds. It also
+fails if it changes the class so that a claim may not use it. The old
+configuration then stays. A restart with such a configuration fails. The
+configuration status names the claim. The saved claims stay. Revert the
+configuration to start the plugin again. A class with `pctPriority` is an
+exception. The failed restart may already give the claimed CPUs the shared
+pool's priority. The restart after the revert gives them their class again.
+
 Preparing fails in these cases. The pod events say why.
 
 - No class in `cpuClasses` has the name.

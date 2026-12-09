@@ -78,11 +78,15 @@ func (p *policy) restoreAllocations(allocations *allocations) error {
 // pool is gone or whose CPUs we cannot grant any more moves to other CPUs of
 // the same devices. A claim keeps the memory nodes it had. It fails if a
 // device has too few CPUs for a claim. It also fails if the nodes of a claim
-// have too little memory for it.
+// have too little memory for it. It fails if a claim may not use its CPU class
+// any more.
 func (p *policy) restoreClaims() error {
 	saved := p.newAllocations()
 	if !p.cache.GetPolicyEntry(keyAllocations, &saved) {
 		return nil
+	}
+	if err := checkHeldClasses(opt.CPUClasses, saved.claims); err != nil {
+		return err
 	}
 
 	// Only the claims are restored. Sync() allocates every running

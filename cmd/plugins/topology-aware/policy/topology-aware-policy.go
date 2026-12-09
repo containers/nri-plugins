@@ -124,7 +124,6 @@ func (p *policy) Setup(opts *policyapi.BackendOptions) error {
 	opt = cfg
 	defaultPrio = cfg.DefaultCPUPriority.Value()
 
-	defer p.commitCpuClasses("setup")
 	defer p.applyIrqAffinity("setup")
 
 	if err := p.initialize(); err != nil {
@@ -138,6 +137,12 @@ func (p *policy) Setup(opts *policyapi.BackendOptions) error {
 	if err := p.restoreClaims(); err != nil {
 		return policyError("failed to initialize %s policy: %w", PolicyName, err)
 	}
+
+	// Setup writes the CPU classes only when it succeeds. A failed setup
+	// would otherwise put the shared pool's class on the running claims'
+	// CPUs. PCT writes its CLOS associations at once, so this holds only for
+	// the other class settings.
+	p.commitCpuClasses("setup")
 
 	log.Infof("***** default CPU priority is %s", defaultPrio)
 
@@ -534,8 +539,11 @@ func (p *policy) Reconfigure(newCfg any) error {
 
 	log.Infof("updated configuration: %+v", cfg)
 
-	// The check goes before initialize(), because initialize() writes the
+	// The checks go before initialize(), because initialize() writes the
 	// new CPU classes to the hardware.
+	if err := checkHeldClasses(cfg.CPUClasses, p.allocations.claims); err != nil {
+		return policyError("failed to reconfigure: %v", err)
+	}
 	if err := p.checkDRAValues(cfg.CPUClasses); err != nil {
 		return policyError("failed to reconfigure: %v", err)
 	}
