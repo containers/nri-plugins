@@ -13,13 +13,19 @@
 #   and huge=within_size. The pool server creates the backing files of the
 #   devices there, so the pages of every device are memory of package 1,
 #   the far package, in 2 MiB pages where possible.
+# - With DEMO_LLM_LATENCY_LINK=MHZ, it makes the way to the far memory
+#   slower, like a slower CXL link: it pins the uncore frequency of every
+#   uncore die of the far package, compute and IO, to MHZ. The near
+#   package keeps its own settings, so the VMs' own memory stays at full
+#   speed. No process runs for this.
 #
 # The local setup is the far setup without the far package. It sets the
 # same tunables, pins the VMs the same way and keeps their memory, but it
 # mounts the pool directory as a tmpfs with mpol=interleave:<the near
 # nodes> and huge=within_size. The device memory is then on the nodes of
-# the VMs' own package. This is the best placement that the host has for
-# a model in memory, and the baseline for the far setup.
+# the VMs' own package. It sets no link level. This is the best placement
+# that the host has for a model in memory, and the baseline for the far
+# setup.
 #
 # "on" saves every value that it changes in the state file first, and "off"
 # restores them all. An "on" that fails or gets SIGINT, SIGTERM or SIGHUP
@@ -37,25 +43,31 @@ NODE_SYS=/sys/devices/system/node
 CPU_SYS=/sys/devices/system/cpu
 NEAR_PKG=0
 FAR_PKG=1
+LATENCY_LINK="${DEMO_LLM_LATENCY_LINK:-}"
+UNCORE_SYS=/sys/devices/system/cpu/intel_uncore_frequency
 SETUP=far                    # the setup of "on": far or local
 TMPFS_SOURCE=cxl-demo-far    # the source name of the pool tmpfs in the mount table
 TMPFS_SOURCES="cxl-demo-far cxl-demo-near"   # the source names of the pool tmpfs of both setups
 
 usage() {
     cat <<EOF
-usage: latency.sh on [far|local] | off | status
+usage: latency.sh on [far|local] | off | status | links
   on       pin the demo VMs and their memory to package 0, turn off
            automatic NUMA balancing, KSM and memory demotion, and mount the
            pool directory as a tmpfs; every changed value is saved first,
            and an "on" that fails or gets SIGINT, SIGTERM or SIGHUP
            restores them. The setup (far if you give none) sets what
            else happens:
-             far    the tmpfs is memory of package 1 (mpol=bind)
+             far    the tmpfs is memory of package 1 (mpol=bind), and
+                    package 1 gets the link level of DEMO_LLM_LATENCY_LINK
+                    if it is set
              local  the tmpfs is memory of package 0, spread over its nodes
-                    (mpol=interleave)
+                    (mpol=interleave); no link level
   off      restore every saved value (nothing to do without a state)
   status   show the topology, the settings, the demo VMs and their memory,
-           the placement of the pool files, the other VMs on the host
+           the placement of the pool files, the uncore of both packages,
+           the other VMs on the host
+  links    print the levels of DEMO_LLM_LATENCY_LINK
 Environment:
   DEMO_POOL_DIR       the pool directory of the demo: empty or missing, and
                       not a mount point, at "on"
@@ -63,6 +75,11 @@ Environment:
                       by spaces
   DEMO_STATE_DIR      the directory of the state file latency.state
                       (now $DEMO_STATE_DIR)
+  DEMO_LLM_LATENCY_LINK
+                      off (default) or the link level of package 1's
+                      memory (the far setup only): $(link-levels). Level
+                      MHZ pins every uncore die of package 1, compute and
+                      IO, to MHZ. See docs/memory/cxl/demo.md
   LATENCY_TMPFS_SIZE  the size of the pool tmpfs (default: half of the
                       memory of the nodes that the setup puts it on)
 "on" and "off" need sudo without a password; "status" uses it if it can.
@@ -371,6 +388,101 @@ tunables-status() {
     for f in numad memtierd tuned; do
         ! pgrep -x "$f" >/dev/null || echo "  $f runs: it may move pages or change settings"
     done
+}
+
+### The link levels ###
+# A link level makes the way from the near CPUs to the far memory slower,
+# like a slower CXL link to the device. Level MHZ pins min_freq_khz and
+# max_freq_khz of every uncore die of the far package to MHZ. An uncore die
+# is a directory uncoreNN of the intel_uncore_frequency driver (TPMI). A
+# compute die has the cores, caches and memory controllers, and an IO die
+# has the UPI links. A read from the near package crosses both kinds of die
+# of the far package, and a read of the near package's own memory crosses
+# none of them. The hardware keeps each die at or above its own floor, so a
+# compute die can run faster than a low level.
+
+link-levels() {
+    # Usage: link-levels
+    #
+    # Print the levels of DEMO_LLM_LATENCY_LINK, separated by spaces.
+    echo "1600 800 400"
+}
+
+uncore-dies() {
+    # Usage: uncore-dies PACKAGE
+    #
+    # Print the directories of the uncore dies of the package PACKAGE, one
+    # per line.
+    local d
+    for d in "$UNCORE_SYS"/uncore[0-9]*; do
+        [ -d "$d" ] && [ "$(read-file "$d/package_id")" == "$1" ] && echo "$d"
+    done
+    return 0
+}
+
+link-check() {
+    # Usage: link-check
+    #
+    # Exit unless DEMO_LLM_LATENCY_LINK is unset, off or a level, and the
+    # far package has uncore dies. Set LATENCY_LINK to empty for off.
+    case "$LATENCY_LINK" in
+        ""|off) LATENCY_LINK=""; return 0;;
+    esac
+    [[ " $(link-levels) " == *" $LATENCY_LINK "* ]] ||
+        die "DEMO_LLM_LATENCY_LINK is $LATENCY_LINK: it is off or one of the levels $(link-levels)"
+    [ -n "$(uncore-dies "$FAR_PKG")" ] ||
+        die "DEMO_LLM_LATENCY_LINK=$LATENCY_LINK needs the uncore dies of package $FAR_PKG in $UNCORE_SYS (the intel_uncore_frequency_tpmi driver)"
+}
+
+uncore-pin() {
+    # Usage: uncore-pin DIE KHZ
+    #
+    # Set min_freq_khz and max_freq_khz of the uncore die directory DIE to
+    # KHZ, after saving each value that changes. The order of the writes
+    # keeps min at most max at every step, and "off" restores them in the
+    # reverse order, which keeps that, too.
+    local d="$1" khz="$2" label min
+    label="uncore $(basename "$d") of package $(read-file "$d/package_id")"
+    min=$(read-file "$d/min_freq_khz") || { warn "$label: cannot read $d/min_freq_khz"; return 1; }
+    if [ "$khz" -ge "$min" ]; then
+        set-saved "$label: max kHz" "$d/max_freq_khz" "$khz" && set-saved "$label: min kHz" "$d/min_freq_khz" "$khz"
+    else
+        set-saved "$label: min kHz" "$d/min_freq_khz" "$khz" && set-saved "$label: max kHz" "$d/max_freq_khz" "$khz"
+    fi
+}
+
+link-on() {
+    # Usage: link-on
+    #
+    # Pin every uncore die of the far package to the link level
+    # LATENCY_LINK. Succeed without a level.
+    local d
+    [ -n "$LATENCY_LINK" ] || return 0
+    for d in $(uncore-dies "$FAR_PKG"); do
+        uncore-pin "$d" "$((LATENCY_LINK * 1000))" || return 1
+    done
+    state-put info link "$LATENCY_LINK" || { warn "cannot write $STATE"; return 1; }
+    say "link level $LATENCY_LINK: the uncore dies of package $FAR_PKG pinned to $LATENCY_LINK MHz"
+}
+
+link-status() {
+    # Usage: link-status
+    #
+    # Print the frequency limits and the current frequency of each uncore
+    # die in MHz, with the saved values of the limits that "on" changed.
+    local d f mhz saved line any=""
+    for d in "$UNCORE_SYS"/uncore[0-9]*; do
+        [ -d "$d" ] || continue
+        any=1
+        line="  $(basename "$d"): package $(read-file "$d/package_id")"
+        for f in min max current; do
+            mhz=$(read-file "$d/${f}_freq_khz") && mhz="$((mhz / 1000))" || mhz="?"
+            saved=$(state-values file "$d/${f}_freq_khz" | head -n 1)
+            line+=", $f $mhz${saved:+ (saved: $((saved / 1000)))}"
+        done
+        echo "$line MHz"
+    done
+    [ -n "$any" ] || echo "  no uncore dies in $UNCORE_SYS"
 }
 
 ### The demo VMs ###
@@ -745,13 +857,27 @@ setup-name() {
     esac
 }
 
+link-refuse() {
+    # Usage: link-refuse
+    #
+    # Exit if DEMO_LLM_LATENCY_LINK asks for a link level: the local setup
+    # sets none.
+    case "$LATENCY_LINK" in
+        ""|off) LATENCY_LINK=""; return 0;;
+    esac
+    die "DEMO_LLM_LATENCY_LINK is $LATENCY_LINK: the local setup sets no link level, only the far setup does"
+}
+
 setup-apply() {
     # Usage: setup-apply
     #
     # Make the changes of the setup SETUP, each after saving its old value.
     # Fail at the first change that fails. Both setups turn off the
-    # tunables, pin the VMs and mount the pool tmpfs.
-    tunables-on && vms-on && pool-mount
+    # tunables, pin the VMs and mount the pool tmpfs. The far setup also
+    # sets the link level of the far package.
+    tunables-on && vms-on && pool-mount || return 1
+    [ "$SETUP" == far ] || return 0
+    link-on
 }
 
 cmd-on() {
@@ -769,6 +895,11 @@ cmd-on() {
     problem=$(topology-problem "$SETUP")
     [ -z "$problem" ] || die "$problem"
     pool-check
+    if [ "$SETUP" == far ]; then
+        link-check
+    else
+        link-refuse
+    fi
     [ -n "$VM_DIRS" ] || die "DEMO_VM_DIRS is not set: the e2e output directories of the demo VMs"
     vms-find
     for tool in taskset migratepages findmnt mountpoint flock; do
@@ -842,11 +973,12 @@ cmd-off() {
 }
 
 cmd-status() {
-    local since setup name pool problem saved
+    local since setup name pool problem saved link
     DEMO_PIDS=""
     topology
     since=$(state-values info since)
     setup=$(state-values info setup | tail -n 1)
+    link=$(state-values info link | tail -n 1)
     saved=$(state-restorable | wc -l)
     if state-restorable | grep -qv $'^mount\t'; then
         echo "latency: on, ${setup:-?} setup, since ${since:-?} ($saved saved values in $STATE)"
@@ -870,6 +1002,8 @@ cmd-status() {
     vms-status "$pool"
     echo "pool directory:"
     pool-status "$pool"
+    echo "link level: ${link:-none}"
+    link-status
     echo "other VMs on this host (latency on does not touch them):"
     other-vms-status
 }
@@ -880,6 +1014,7 @@ main() {
         on) cmd-on "${2:-}";;
         off) cmd-off;;
         status) cmd-status;;
+        links) link-levels;;
         ""|-h|--help|help) usage;;
         *) usage >&2; exit 2;;
     esac

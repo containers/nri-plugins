@@ -863,10 +863,12 @@ def llm_test():
     rows = llm.result_rows(rec)
     expect("result_rows", [r[6] for r in rows] == ["r-tool", "r-text"] and rows[0][2:4] == ["within_size", "99%"]
            and rows[0][9].startswith("22 (") and rows[0][10] == "44.4", str(rows))
-    # The latency column names the setup: off, local or far.
-    for latency, want in (("off", "off"), ("local", "local"), ("far", "far"), ("bogus", "?")):
-        got = llm.result_rows(dict(rec, latency=latency))[0][1]
-        expect("result_rows latency %s" % latency, got == want, got)
+    # The latency column names the setup: off, local, far, or far with a link level.
+    for latency, link, want in (("off", "off", "off"), ("local", "off", "local"), ("far", "off", "far"),
+                                ("far", "800", "far+link800"), ("far", "400", "far+link400"), ("far", None, "far"),
+                                ("bogus", "off", "?"), ("local", None, "local")):
+        got = llm.result_rows(dict(rec, latency=latency, latencyLink=link))[0][1]
+        expect("result_rows latency %s link %s" % (latency, link), got == want, got)
     got = [llm.latency_setup(name) for name in (None, "", "off", "local", "far", "on")]
     expect("latency_setup", got == ["off", "off", "off", "local", "far", "?"], str(got))
 

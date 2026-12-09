@@ -23,8 +23,8 @@ reader and its mapping of the gguf.
 
 results prints a table of the bench results in run/llm-results/ (or in the
 FILEs). The steps of llm-share save each bench there with the context it
-ran in: the model, the access, the latency setup (off, local or far),
-the pool directory with its page size, and the setup.
+ran in: the model, the access, the latency setup (off, local or far, with
+the link level), the pool directory with its page size, and the setup.
 """
 import glob
 import json
@@ -267,8 +267,9 @@ def latency_setup(name):
 
 
 def latency_label(rec):
-    """Return the latency setup of the saved result REC: off, local or far."""
-    return latency_setup(rec.get("latency") or "?")
+    """Return the latency setup of the saved result REC: off, local or far, with "+linkMHZ" for a link level."""
+    link = rec.get("latencyLink") or "off"
+    return latency_setup(rec.get("latency") or "?") + ("" if link == "off" else "+link" + link)
 
 
 def latency_status(state):
@@ -285,19 +286,20 @@ def latency_status(state):
 def save_bench(state, bench, access):
     """Save the BENCH result of the readers of ACCESS with its context to a file in RESULTS_DIR and return the file's path.
 
-    The context is the model, the access, the latency setup and its
-    status, the mount of the pool directory, how much of llm0 the qemus
-    map in 2 MiB pages, and the setup.
+    The context is the model, the access, the latency setup with its
+    link level and status, the mount of the pool directory, how much of
+    llm0 the qemus map in 2 MiB pages, and the setup.
     """
     vms = {vm: {"mapping": file_mapping(pid, state.get("POOL_DEVICE_DATA") or "") if pid else {}}
            for vm, pid in ((vm, qemu_pid(state.get(key) or "")) for vm, key in VMS)}
     rec = {"bench": bench, "access": access, "model": state.get("DEMO_LLM_MODEL"), "modelFile": state.get("LLM_MODEL_FILE"),
-           "latency": latency_setup(state.get("DEMO_LLM_LATENCY")),
+           "latency": latency_setup(state.get("DEMO_LLM_LATENCY")), "latencyLink": state.get("DEMO_LLM_LATENCY_LINK") or "off",
            "latencyStatus": latency_status(state),
            "pool": dict(pool_mount(state), mappings={vm: v["mapping"] for vm, v in vms.items()}, pmdShare=pmd_share(vms)),
            "setup": state.get("SETUP_OUTPUT_DIR"), "saved": time.time()}
     os.makedirs(RESULTS_DIR, exist_ok=True)
-    name = "%s-%s-latency-%s-%s-%s.json" % (time.strftime("%Y%m%d-%H%M%S"), rec["model"], rec["latency"], access, bench.get("mode"))
+    name = "%s-%s-latency-%s%s-%s-%s.json" % (time.strftime("%Y%m%d-%H%M%S"), rec["model"], rec["latency"],
+                                              "" if rec["latencyLink"] == "off" else "-link" + rec["latencyLink"], access, bench.get("mode"))
     path = os.path.join(RESULTS_DIR, name)
     with open(path, "w") as f:
         json.dump(rec, f, indent=1, sort_keys=True)
@@ -341,7 +343,8 @@ def cmd_results(files):
         print("  ".join(v.ljust(width[i]) for i, v in enumerate(r)).rstrip())
     print("TTFT: request sent -> first streamed delta (client); prompt: the server's prompt time; TPOT: the server's time")
     print("per token of a tool-call answer, else the client's; median (min-max) of the samples of each reader;")
-    print("latency: the setup (off: VMs unpinned; local: VMs and model on socket 0; far: model on socket 1)")
+    print("latency: the setup (off: VMs unpinned; local: VMs and model on socket 0; far: model on socket 1,")
+    print("+linkMHZ: the uncore dies of socket 1 pinned to MHZ)")
     print("huge: the huge= option of the pool tmpfs; 2M: how much of llm0 the qemus map in 2 MiB pages")
 
 

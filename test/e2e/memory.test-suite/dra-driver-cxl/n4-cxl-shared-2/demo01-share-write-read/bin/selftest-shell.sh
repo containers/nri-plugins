@@ -3,7 +3,8 @@
 # patch of the e2e library. It needs no root, cluster or VM, and selftest.py
 # runs it. The script replaces sudo, findmnt, mount, umount, taskset and
 # migratepages with stubs in a temporary directory and uses a fake /sys
-# tree. It prints the failed checks and exits 1 if there are any.
+# tree with uncore dies. It prints the failed checks and exits 1 if there
+# are any.
 
 BIN="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TMP="$(mktemp -d)"
@@ -195,8 +196,10 @@ fake-host() {
     #
     # Write a fake /sys under TMP/sys: two packages of four CPUs, with
     # FAKE_NODES_PER_PACKAGE nodes each (1 or 2, default 1). It splits the
-    # CPUs 0-3 and 4-7 evenly and gives each node 4 GiB.
-    local sys="$TMP/sys" cpu n per="${FAKE_NODES_PER_PACKAGE:-1}" nodes
+    # CPUs 0-3 and 4-7 evenly and gives each node 4 GiB. Each package has
+    # two uncore dies, the first with the limits 800-2200 MHz and the
+    # second with 800-2500 MHz.
+    local sys="$TMP/sys" cpu n per="${FAKE_NODES_PER_PACKAGE:-1}" nodes die d
     nodes=$((2 * per))
     rm -rf "$sys"
     mkdir -p "$sys/node"
@@ -211,6 +214,26 @@ fake-host() {
         mkdir -p "$sys/cpu/cpu$cpu/topology"
         echo $((cpu / 4)) > "$sys/cpu/cpu$cpu/topology/physical_package_id"
     done
+    for die in 0 1 2 3; do
+        d="$sys/uncore/uncore0$die"
+        mkdir -p "$d"
+        echo $((die / 2)) > "$d/package_id"
+        echo 800000 > "$d/min_freq_khz"
+        echo $((die % 2 ? 2500000 : 2200000)) > "$d/max_freq_khz"
+        echo 1200000 > "$d/current_freq_khz"
+    done
+}
+
+uncore-limits() {
+    # Usage: uncore-limits
+    #
+    # Print the min and max kHz of each uncore die of the fake /sys, like
+    # "uncore00=800000-2200000 ...".
+    local d out=()
+    for d in "$TMP/sys/uncore"/uncore*; do
+        out+=("$(basename "$d")=$(cat "$d/min_freq_khz")-$(cat "$d/max_freq_khz")")
+    done
+    echo "${out[*]}"
 }
 
 # shellcheck disable=SC2329 # latency.sh calls the functions that this replaces
@@ -226,7 +249,7 @@ latency-source() {
     PATH="$STUBS:$PATH"
     # shellcheck source-path=SCRIPTDIR source=latency.sh
     source "$BIN/latency.sh"
-    NODE_SYS="$TMP/sys/node" CPU_SYS="$TMP/sys/cpu"
+    NODE_SYS="$TMP/sys/node" CPU_SYS="$TMP/sys/cpu" UNCORE_SYS="$TMP/sys/uncore"
     POOL_DIR="$DEMO_POOL_DIR"
     VM_DIRS=none
     POOL_SRC_DIR="$TMP" NUMA_PLACE=/bin/true
@@ -278,8 +301,8 @@ mount-order-test() {
 
 # shellcheck disable=SC2329 # latency.sh calls the functions that this replaces
 on-test() {
-    # Check that cmd-on restores what it changed (the tunable and the tmpfs
-    # mount) after a signal or a failure halfway through.
+    # Check that cmd-on restores what it changed (the tunable, the tmpfs
+    # mount and an uncore die) after a signal or a failure halfway through.
     local out rc pid i
     for how in signal failure; do
         fake-host
@@ -291,15 +314,17 @@ on-test() {
             latency-source
             tunables-on() { set-saved "a tunable" "$TMP/tunable" 0; }
             if [ "$how" == signal ]; then
-                # Wait for the signal after the mount. The loop lets bash
+                # Pin a die, then wait for the signal. The loop lets bash
                 # run the trap after each short sleep.
-                pool-tmpfs-check() {
+                link-on() {
+                    uncore-pin "$UNCORE_SYS/uncore02" 400000 || return 1
                     touch "$TMP/on-waits"
                     while :; do sleep 0.1; done
                 }
             else
-                pool-tmpfs-check() { warn "no tmpfs"; return 1; }
+                link-on() { uncore-pin "$UNCORE_SYS/uncore02" 400000; warn "no link"; return 1; }
             fi
+            LATENCY_LINK=$(link-levels | cut -d' ' -f1)
             cmd-on
         ) > "$TMP/on.out" 2>&1 &
         pid=$!
@@ -316,6 +341,8 @@ on-test() {
         expect "$how: latency.sh on exits 1 (rc $rc): $out" test "$rc" == 1
         expect "$how: the tunable is back: $out" test "$(cat "$TMP/tunable")" == 1
         expect "$how: the pool tmpfs is unmounted: $out" test ! -s "$STUB_MOUNTS"
+        expect "$how: the uncore limits are back: $(uncore-limits)" \
+            test "$(uncore-limits)" == "uncore00=800000-2200000 uncore01=800000-2500000 uncore02=800000-2200000 uncore03=800000-2500000"
         expect "$how: the state file is kept as .last" test -f "$TMP/state/latency.state.last"
         expect "$how: no state file is left" test ! -f "$TMP/state/latency.state"
         if [ "$how" == signal ]; then
@@ -328,14 +355,14 @@ on-test() {
 
 # shellcheck disable=SC2329 # latency.sh calls the functions that this replaces
 setup-run() {
-    # Usage: setup-run SETUP
+    # Usage: setup-run SETUP [LINK]
     #
     # Print what cmd-on SETUP, cmd-status and cmd-off print on the fake host
-    # that the caller made with fake-host. They run with the stubs and a
-    # tunable in TMP/tunable. The function leaves out the pinning and the
-    # lists of other processes. MARK lines say what the host looked like
-    # after cmd-on and after cmd-off. The state, the mounts and the stub log
-    # stay for the caller.
+    # that the caller made with fake-host. They run with the stubs, a tunable
+    # in TMP/tunable and the link level LINK, if given. The function leaves
+    # out the pinning and the lists of other processes. MARK lines say what
+    # the host looked like after cmd-on and after cmd-off. The state, the
+    # mounts and the stub log stay for the caller.
     echo 1 > "$TMP/tunable"
     : > "$STUB_MOUNTS"
     : > "$STUB_LOG"
@@ -345,15 +372,65 @@ setup-run() {
         tunables-status() { :; }
         vms-status() { :; }
         tunables-on() { set-saved "a tunable" "$TMP/tunable" 0; }
+        LATENCY_LINK="${2:-}"
         cmd-on "$1"
         echo "MARK on rc $?"
+        echo "MARK uncore after on: $(uncore-limits)"
         echo "MARK mounts: $(cut -f2,3 "$STUB_MOUNTS" | tr '\t' ' ')"
         echo "MARK state: $(tr '\t' ' ' < "$STATE" | grep -E '^(info setup|mount) ' | tr '\n' ';')"
         cmd-status
         cmd-off
         echo "MARK off rc $?"
         echo "MARK after off: tunable $(cat "$TMP/tunable"), mounts $(grep -c . "$STUB_MOUNTS")"
+        echo "MARK uncore after off: $(uncore-limits)"
     ) 2>&1
+}
+
+# shellcheck disable=SC2329 # latency.sh calls the functions that this replaces
+link-test() {
+    # Check the link levels of the far setup. on pins every uncore die of
+    # the far package to the level's MHz and no die of the near package,
+    # status shows the level, and off restores the limits. uncore-pin writes
+    # min first when it lowers the limits and max first when it raises
+    # them. A bad level, a level of the local setup and a host without
+    # uncore dies are refused before anything changes.
+    local out level boot="uncore00=800000-2200000 uncore01=800000-2500000 uncore02=800000-2200000 uncore03=800000-2500000"
+    expect "link: the levels are 1600 800 400" test "$(bash -c 'source "$1"; link-levels' _ "$BIN/latency.sh")" == "1600 800 400"
+    FAKE_NODES_PER_PACKAGE=2 fake-host
+    for level in 1600 400; do
+        out=$(setup-run far "$level")
+        expect "link $level: on succeeds: $out" contains "$out" "MARK on rc 0"
+        expect "link $level: on says what it set: $out" contains "$out" "link level $level: the uncore dies of package 1 pinned to $level MHz"
+        expect "link $level: on pins the far dies only: $out" \
+            contains "$out" "MARK uncore after on: uncore00=800000-2200000 uncore01=800000-2500000 uncore02=${level}000-${level}000 uncore03=${level}000-${level}000"
+        expect "link $level: the status names the level: $out" contains "$out" "link level: $level"
+        expect "link $level: the status shows the saved limits: $out" contains "$out" "uncore02: package 1, min $level (saved: 800), max $level (saved: 2200), current 1200 MHz"
+        expect "link $level: off succeeds: $out" contains "$out" "MARK off rc 0"
+        expect "link $level: off restores the limits: $out" contains "$out" "MARK uncore after off: $boot"
+    done
+
+    out=$( (latency-source; topology
+            uncore-pin "$UNCORE_SYS/uncore02" 400000
+            uncore-pin "$UNCORE_SYS/uncore03" 1200000
+            echo "ORDER $(cut -f2 "$STATE" | sed 's|.*/\(uncore0.\)/\(m..\)_freq_khz|\1:\2|' | xargs)"
+            echo "PINNED $(uncore-limits)"
+            restore-all && echo "RESTORED $(uncore-limits)") 2>&1)
+    expect "uncore-pin writes min first to lower and max first to raise: $out" contains "$out" "ORDER uncore02:min uncore02:max uncore03:max uncore03:min"
+    expect "uncore-pin pins min = max: $out" contains "$out" "uncore02=400000-400000 uncore03=1200000-1200000"
+    expect "restore-all restores the pinned limits: $out" contains "$out" "RESTORED $boot"
+
+    out=$(setup-run far 1200)
+    expect "link: a bad level is refused: $out" contains "$out" "DEMO_LLM_LATENCY_LINK is 1200: it is off or one of the levels 1600 800 400"
+    expect "link: a bad level changes nothing: $out" test "$(cat "$TMP/tunable")/$(uncore-limits)" == "1/$boot"
+    out=$(setup-run local 800)
+    expect "link: the local setup refuses a level: $out" contains "$out" "DEMO_LLM_LATENCY_LINK is 800: the local setup sets no link level"
+    expect "link: the refused local setup mounts nothing: $out" test ! -s "$STUB_MOUNTS"
+    out=$(setup-run far off)
+    expect "link: the level off sets nothing: $out" contains "$out" "MARK uncore after on: $boot"
+    rm -rf "$TMP/sys/uncore"
+    out=$(setup-run far 800)
+    expect "link: a host without uncore dies is refused: $out" contains "$out" "needs the uncore dies of package 1"
+    expect "link: the refused setup leaves the tunable: $out" test "$(cat "$TMP/tunable")" == 1
 }
 
 far-test() {
@@ -393,6 +470,10 @@ local-test() {
         contains "$out" "MARK after off: tunable 1, mounts 0"
     expect "local: the state is kept as .last" test -f "$TMP/state/latency.state.last"
 
+    # The level "off" means no link level, also for the local setup.
+    out=$(setup-run local off)
+    expect "local with the link level off is fine: $out" contains "$out" "MARK on rc 0"
+
     # With one socket, the local setup works because the near package is all there is, and the far setup does not.
     FAKE_NODES_PER_PACKAGE=2 fake-host
     rm -rf "$TMP/sys/node/node2" "$TMP/sys/node/node3"
@@ -419,7 +500,8 @@ local-test() {
 setup-name-test() {
     # Check the names of the latency setups. latency.sh takes far and local,
     # and the demo command and the setup test also take off. Check that demo
-    # setup refuses a bad name before it changes anything.
+    # setup refuses a bad name, and a link level without far or an unknown
+    # one, before it changes anything.
     local demo="$BIN/demo" setup="$BIN/../../test98-demo-setup/code.var.sh"
     local name sh_want demo_want got out rc
     # Columns: NAME, what latency.sh prints, what the demo and the setup test print.
@@ -453,6 +535,18 @@ EOF
     out=$(DEMO_STATE_DIR="$TMP/demo-state" DEMO_LLM_LATENCY=bogus "$demo" setup llm-share 2>&1) || rc=$?
     expect "demo setup refuses DEMO_LLM_LATENCY=bogus (rc $rc): $out" test "$rc" == 1
     expect "demo setup names the setups: $out" contains "$out" "DEMO_LLM_LATENCY is bogus: off, local or far"
+    rc=0
+    out=$(DEMO_STATE_DIR="$TMP/demo-state" DEMO_LLM_LATENCY=local DEMO_LLM_LATENCY_LINK=800 "$demo" setup llm-share 2>&1) || rc=$?
+    expect "demo setup refuses a link level with the local setup (rc $rc): $out" test "$rc" == 1
+    expect "demo setup says that local sets no link level: $out" contains "$out" "DEMO_LLM_LATENCY_LINK=800 needs DEMO_LLM_LATENCY=far (the local setup sets no link level)"
+    rc=0
+    out=$(DEMO_STATE_DIR="$TMP/demo-state" DEMO_LLM_LATENCY_LINK=800 "$demo" setup llm-share 2>&1) || rc=$?
+    expect "demo setup refuses a link level with latency off (rc $rc): $out" test "$rc" == 1
+    expect "demo setup says that a link level needs far: $out" contains "$out" "DEMO_LLM_LATENCY_LINK=800 needs DEMO_LLM_LATENCY=far"
+    rc=0
+    out=$(DEMO_STATE_DIR="$TMP/demo-state" DEMO_LLM_LATENCY=far DEMO_LLM_LATENCY_LINK=12345 "$demo" setup llm-share 2>&1) || rc=$?
+    expect "demo setup refuses an unknown link level (rc $rc): $out" test "$rc" == 1
+    expect "demo setup names the link levels: $out" contains "$out" "DEMO_LLM_LATENCY_LINK is 12345: it is off or one of the levels $(bash "$BIN/latency.sh" links)"
     expect "the refused setups left no state behind" test ! -e "$TMP/demo-state"
 }
 
@@ -533,6 +627,7 @@ local-test
 setup-name-test
 pin-test
 mount-order-test
+link-test
 on-test
 
 if [ -s "$FAILED" ]; then

@@ -64,7 +64,7 @@ usage: demo COMMAND
   llm mem LABEL [--since LABEL] | results [FILE...]
                            llm-share on the host: the memory of the model
                            in the host and in the VMs; the bench results
-  latency on [far|local]|off|status
+  latency on [far|local]|off|status|links
                            llm-share: the latency setups of the pool memory
                            on a two-socket host (bin/latency.sh)
   wizard [new OPTIONS|list|yaml NAME|delete NAME...|--all]
@@ -92,6 +92,10 @@ Environment of setup llm-share:
                            model spread over all nodes), local (VMs on
                            socket 0, the model on socket 0's nodes) or far
                            (VMs on socket 0, the model on socket 1)
+  DEMO_LLM_LATENCY_LINK    off (default) or a link level of bin/latency.sh
+                           (with DEMO_LLM_LATENCY=far): MHz that the uncore
+                           dies of the far socket are pinned to,
+                           "demo latency links"
   DEMO_LLM_REPEAT          bench repetitions (default 3)
   DEMO_POOL_DIR            the pool directory, a tmpfs that setup mounts
                            (default /tmp/fake-cxl-pool-llm; without sudo
@@ -169,6 +173,18 @@ latency-setup() {
     esac
 }
 
+latency-link-check() {
+    # Usage: latency-link-check
+    #
+    # Die unless DEMO_LLM_LATENCY_LINK is off or unset, or it is a link
+    # level of bin/latency.sh and DEMO_LLM_LATENCY is far.
+    local level="${DEMO_LLM_LATENCY_LINK:-off}"
+    [ "$level" == off ] && return 0
+    [ "${DEMO_LLM_LATENCY:-off}" == far ] || die "DEMO_LLM_LATENCY_LINK=$level needs DEMO_LLM_LATENCY=far (the local setup sets no link level)"
+    [[ " $("$DEMO_BIN/latency.sh" links) " == *" $level "* ]] ||
+        die "DEMO_LLM_LATENCY_LINK is $level: it is off or one of the levels $("$DEMO_BIN/latency.sh" links)"
+}
+
 print-commands() {
     local case="${1:-$CASES}"
     cat <<EOF
@@ -196,6 +212,7 @@ cmd-setup() {
         [[ "${DEMO_LLM_ACCESS:-direct}" =~ ^(direct|cached)$ ]] || die "DEMO_LLM_ACCESS is direct or cached"
         setup=$(latency-setup) || die "DEMO_LLM_LATENCY is $DEMO_LLM_LATENCY: off, local or far"
         export DEMO_LLM_LATENCY="$setup"
+        latency-link-check
     fi
     # shellcheck disable=SC2012 # the newest by mtime, like the e2e framework
     tar=$(ls -1t "$NRI_SRC"/build/images/nri-dra-driver-cxl-image-*.tar 2>/dev/null | head -n 1)
