@@ -1214,7 +1214,8 @@ func (p *policy) swapClaim(uid string, c, next *claim) bool {
 
 // swapClaims replaces the claims by the ones in next, with the CPUs those
 // hold, and tells whether it did. It keeps all claims if one of next cannot
-// have its CPUs.
+// have its CPUs. The CPUs the claims give up get the shared pool class. Each
+// claim's new CPUs get the claim's classes.
 func (p *policy) swapClaims(next map[string]*claim) bool {
 	uids := slices.Sorted(maps.Keys(next))
 	for _, uid := range uids {
@@ -1238,7 +1239,11 @@ func (p *policy) swapClaims(next map[string]*claim) bool {
 	}
 	for _, uid := range uids {
 		log.Infof("moved DRA claim %s from CPUs %s to %s", uid, p.allocations.claims[uid].ExclusiveCPUs(), next[uid].ExclusiveCPUs())
+		p.resetCpuClass("DRA claim "+uid, p.allocations.claims[uid].cpus())
+	}
+	for _, uid := range uids {
 		p.allocations.claims[uid] = next[uid]
+		p.useClaimClasses(uid, next[uid])
 	}
 	return true
 }
@@ -1303,6 +1308,7 @@ func (p *policy) moveClaim(uid string, c *claim, why error) error {
 	moved.mpols = c.mpols
 	moved.classes = c.classes
 	p.allocations.claims[uid] = moved
+	p.useClaimClasses(uid, moved)
 	log.Warnf("%v, moved it from CPUs %s to %s", why, old, moved.ExclusiveCPUs())
 	return nil
 }

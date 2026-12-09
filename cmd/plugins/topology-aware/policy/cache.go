@@ -129,7 +129,8 @@ func (p *policy) reinstateClaims(claims map[string]*claim) error {
 	return nil
 }
 
-// reinstateClaim restores a claim grant.
+// reinstateClaim restores a claim grant and sets the claim's CPU classes on its
+// CPUs.
 func (p *policy) reinstateClaim(uid string, c *claim) error {
 	// A reserved CPU can also be isolated, and Reserve() would then take it
 	// for the isolated part of the claim.
@@ -141,6 +142,8 @@ func (p *policy) reinstateClaim(uid string, c *claim) error {
 		return policyError("failed to reinstate DRA claim %s: %w", uid, err)
 	}
 	p.allocations.claims[uid] = c
+	// initialize has reset every CPU's class.
+	p.useClaimClasses(uid, c)
 	return nil
 }
 
