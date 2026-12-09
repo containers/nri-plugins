@@ -1873,6 +1873,63 @@ drained pods stay in Terminating. Once the plugin starts without the cache,
 the kubelet unprepares their claims and the pods go away. Pods which the drain
 leaves running, such as DaemonSet pods, lose the CPUs of their claims.
 
+### CPU Class of a Claim
+
+A claim, or its device class, can set the [CPU class](#cpu-class-definitions)
+of the claimed CPUs. The `cpuClass` field of a `TopologyAwareClaimConfig`
+names an entry in `cpuClasses`. This claim takes two CPUs and runs them with
+the `powersave` class:
+
+```yaml
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: powersave-cpus
+spec:
+  spec:
+    devices:
+      requests:
+      - name: cpus
+        exactly:
+          deviceClassName: topology-aware.nri.io
+          selectors:
+          - cel:
+              expression: >-
+                "cpuClasses" in device.attributes["topology-aware.nri.io"] &&
+                "powersave" in device.attributes["topology-aware.nri.io"].cpuClasses
+          capacity:
+            requests:
+              cpu: "2"
+      config:
+      - opaque:
+          driver: topology-aware.nri.io
+          parameters:
+            apiVersion: config.nri/v1alpha1
+            kind: TopologyAwareClaimConfig
+            cpuClass: powersave
+```
+
+The selector keeps the claim on nodes that can apply the class. The policy
+sets the class on the claimed CPUs when the kubelet prepares the claim. The
+pod can have any QoS class, because claimed CPUs are always exclusive. A
+config with a `requests` list sets the class only on the CPUs of those
+requests. When the claim is released, its CPUs get the `sharedPoolCPUClass`.
+The policy may fail to write a class setting to sysfs. It then logs the
+error. The claim still prepares.
+
+Preparing fails in these cases. The pod events say why.
+
+- No class in `cpuClasses` has the name.
+- The class is one that a claim may not use. The `cpuClasses` attribute of
+  the devices lists the classes a claim may use.
+- The config sets `cpuClass` for a request on a memory device. A config
+  without a `requests` list applies to every request. So in a claim with
+  memory requests, a config with `cpuClass` must list the CPU requests.
+- Two configs set different classes for one request. For `memoryPolicy`, a
+  later config overrides an earlier one. For `cpuClass`, it does not. The
+  scheduler picked the devices for the CPU class that the `DeviceClass` names.
+  So the claim's own config must not change that class.
+
 ### Known Limitations
 
 - A claim can fail to prepare when the node has too few free CPUs or too
