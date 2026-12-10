@@ -852,6 +852,25 @@ func (a *allocations) delGrant(ctrID string) (Grant, bool) {
 	return g, ok
 }
 
+// addClaim adds or replaces a DRA claim. A claim with an IRQ affinity counts
+// as a change of the IRQ affinity. Its CPUs may be new.
+func (a *allocations) addClaim(uid string, c *claim) {
+	a.claims[uid] = c
+	if c.irqs != nil {
+		a.irqCnt++
+	}
+}
+
+// delClaim deletes a DRA claim.
+func (a *allocations) delClaim(uid string) {
+	if c, ok := a.claims[uid]; ok {
+		delete(a.claims, uid)
+		if c.irqs != nil {
+			a.irqCnt++
+		}
+	}
+}
+
 func (a *allocations) irqState() int {
 	return a.irqCnt
 }

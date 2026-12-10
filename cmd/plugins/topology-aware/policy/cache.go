@@ -44,6 +44,10 @@ func (p *policy) saveAllocations() {
 func (p *policy) restoreAllocations(allocations *allocations) error {
 	savedAllocations := allocations.clone()
 	p.allocations = p.newAllocations()
+	// The count goes on from the old one. A count from zero could end up at
+	// the count we last applied. The IRQ affinity would then not be written
+	// again.
+	p.allocations.irqCnt = allocations.irqCnt
 
 	// Claims go first, so that reinstating the grants neither allocates nor
 	// pins shared containers to claimed CPUs.
@@ -145,7 +149,7 @@ func (p *policy) reinstateClaim(uid string, c *claim) error {
 	if _, err := c.GetCPUNode().FreeSupply().Reserve(c.Grant, nil); err != nil {
 		return policyError("failed to reinstate DRA claim %s: %w", uid, err)
 	}
-	p.allocations.claims[uid] = c
+	p.allocations.addClaim(uid, c)
 	// initialize has reset every CPU's class.
 	p.useClaimClasses(uid, c)
 	return nil

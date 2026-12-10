@@ -622,10 +622,7 @@ func (p *policy) AllocateClaim(
 		c.classes = classes
 		c.prios = prios
 		c.irqs = irqs
-		p.allocations.claims[uid] = c
-		if irqs != nil {
-			p.allocations.irqCnt++
-		}
+		p.allocations.addClaim(uid, c)
 		p.useClaimClasses(uid, c)
 		p.repinHolders(slices.Sorted(maps.Keys(c.moves)))
 		p.saveAllocations()
@@ -697,10 +694,7 @@ func (p *policy) ReleaseClaim(uid types.UID, undo bool) error {
 	c.Release()
 	p.resetCpuClass("DRA claim "+string(uid), c.cpus())
 	p.releaseClaimMemory(string(uid), c)
-	delete(p.allocations.claims, string(uid))
-	if c.irqs != nil {
-		p.allocations.irqCnt++
-	}
+	p.allocations.delClaim(string(uid))
 	if undo {
 		p.moveClaimsBack(c)
 	}
@@ -1392,7 +1386,7 @@ func (p *policy) swapClaims(next map[string]*claim) bool {
 		p.resetCpuClass("DRA claim "+uid, p.allocations.claims[uid].cpus())
 	}
 	for _, uid := range uids {
-		p.allocations.claims[uid] = next[uid]
+		p.allocations.addClaim(uid, next[uid])
 		p.useClaimClasses(uid, next[uid])
 	}
 	return true
@@ -1459,7 +1453,7 @@ func (p *policy) moveClaim(uid string, c *claim, why error) error {
 	moved.classes = c.classes
 	moved.prios = c.prios
 	moved.irqs = c.irqs
-	p.allocations.claims[uid] = moved
+	p.allocations.addClaim(uid, moved)
 	p.useClaimClasses(uid, moved)
 	log.Warnf("%v, moved it from CPUs %s to %s", why, old, moved.ExclusiveCPUs())
 	return nil
