@@ -576,6 +576,9 @@ func (p *policy) AllocateClaim(
 	if err != nil {
 		return nil, fmt.Errorf("claim %s: %w", uid, err)
 	}
+	if err := checkClaimOptions(results, configs); err != nil {
+		return nil, fmt.Errorf("claim %s: %w", uid, err)
+	}
 
 	if !ok {
 		c, err = p.allocateClaim(reqs, true)
@@ -891,6 +894,27 @@ func (p *policy) claimCPUClasses(reqs []draRequest, results []resourceapi.Device
 		}
 	}
 	return classes, nil
+}
+
+// checkClaimOptions fails if a config for a claim result sets an option that
+// is not implemented yet.
+func checkClaimOptions(results []resourceapi.DeviceRequestAllocationResult,
+	configs []resourceapi.DeviceAllocationConfiguration) error {
+	for i, config := range configs {
+		cfg, err := decodeClaimConfig(config.Opaque.Parameters.Raw)
+		if err != nil {
+			return fmt.Errorf("config %d: %w", i, err)
+		}
+		if !slices.ContainsFunc(results, func(r resourceapi.DeviceRequestAllocationResult) bool {
+			return configApplies(config.Requests, r.Request)
+		}) {
+			continue
+		}
+		if cfg.CPUPriority != "" {
+			return fmt.Errorf("config %d: cpuPriority is not implemented", i)
+		}
+	}
+	return nil
 }
 
 // useClaimClasses sets each claim result's CPU class on the result's CPUs.

@@ -4170,6 +4170,14 @@ func TestClaimMemoryPolicies(t *testing.T) {
 			nil,
 		},
 		{
+			"options of another request",
+			[]resourceapi.DeviceAllocationConfiguration{
+				draTestClaimConfig(own, `{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig",`+
+					`"cpuPriority":"low"}`, "c"),
+			},
+			nil,
+		},
+		{
 			"relative nodes are indices",
 			[]resourceapi.DeviceAllocationConfiguration{
 				draTestClaimConfig(own, `{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig",`+
@@ -4192,15 +4200,19 @@ func TestClaimMemoryPolicies(t *testing.T) {
 	}
 }
 
-// Test that decodeClaimConfig reads the CPU class.
+// Test that decodeClaimConfig reads the CPU class and the CPU priority.
 func TestDecodeClaimConfig(t *testing.T) {
 	cfg, err := decodeClaimConfig([]byte(
-		`{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig","cpuClass":"powersave"}`))
+		`{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig","cpuClass":"powersave",` +
+			`"cpuPriority":"low"}`))
 	if err != nil {
 		t.Fatalf("failed to decode claim config: %v", err)
 	}
 	if cfg.CPUClass != "powersave" {
 		t.Errorf("got CPU class %q, expected %q", cfg.CPUClass, "powersave")
+	}
+	if cfg.CPUPriority != "low" {
+		t.Errorf("got CPU priority %q, expected %q", cfg.CPUPriority, "low")
 	}
 }
 
@@ -4235,6 +4247,11 @@ func TestClaimConfigRefused(t *testing.T) {
 			"unknown field",
 			draTestClaimConfig(own, `{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig","irqAffinity":"none"}`),
 			`unknown field "irqAffinity"`,
+		},
+		{
+			"CPU priority",
+			draTestClaimConfig(own, `{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig","cpuPriority":"low"}`),
+			"cpuPriority is not implemented",
 		},
 		{
 			"CPU class",
