@@ -1958,11 +1958,74 @@ Preparing fails in these cases. The pod events say why.
   memory requests, a config with `cpuClass` must list the CPU requests.
 - Two configs set different classes for one request.
 
-For `memoryPolicy`, a later config overrides an earlier one. The claim's own
-config comes after the config of its device class. `cpuClass` does not follow
+For `memoryPolicy` and `cpuPriority`, a later config overrides an earlier
+one. The claim's own config comes after the config of its device class.
+`cpuClass` does not follow
 this rule. A device class can select devices by their `cpuClasses` and set the
 class in its config. The scheduler picks the devices for that class. So the
 claim's own config must not change it.
+
+### CPU Priority of a Claim
+
+A claim, or its device class, can ask for CPUs of a priority. The
+`cpuPriority` field of a `TopologyAwareClaimConfig` takes `high`, `normal`,
+`low` or `none`. These values mean what they mean in the
+`prefer-cpu-priority` annotation. The
+[cpu allocator](../developers-guide/cpu-allocator.md) documentation tells how
+the policy finds the priority of each CPU. A request without `cpuPriority`
+uses `defaultCPUPriority`. A claim cannot set `default`. Leave the field out
+instead.
+
+This claim takes two CPUs of NUMA node 0 and prefers low priority CPUs:
+
+```yaml
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: low-priority-cpus
+spec:
+  spec:
+    devices:
+      requests:
+      - name: cpus
+        exactly:
+          deviceClassName: topology-aware.nri.io
+          selectors:
+          - cel:
+              expression: >-
+                device.attributes["topology-aware.nri.io"].level == "numanode" &&
+                device.attributes["resource.kubernetes.io"].numaNode == 0
+          capacity:
+            requests:
+              cpu: "2"
+      config:
+      - opaque:
+          driver: topology-aware.nri.io
+          parameters:
+            apiVersion: config.nri/v1alpha1
+            kind: TopologyAwareClaimConfig
+            cpuPriority: low
+```
+
+The priority is a preference. On a socket or machine device, the policy picks
+CPUs from the pool with the most free CPUs of the priority. When the device
+has too few free CPUs of the priority, the claim also gets other CPUs of the
+device. The scheduler does not see CPU priorities. So a node without CPUs of
+the priority still prepares the claim.
+
+A claim can give up CPUs in a move, because another claim needs them. The
+claim then keeps the CPUs of its priority first. Its new CPUs are also picked
+with its priority. The policy saves the priority with the claim, so a restart
+keeps it. The policy does not save `defaultCPUPriority` with the claim. After
+a reconfiguration, a claim without `cpuPriority` moves with the new default.
+A claim prepared again with another priority fails.
+
+Preparing fails in these cases. The pod events say why.
+
+- `cpuPriority` has a value other than `high`, `normal`, `low` or `none`.
+- The config sets `cpuPriority` for a request on a memory device. A config
+  without a `requests` list applies to every request. So in a claim with
+  memory requests, a config with `cpuPriority` must list the CPU requests.
 
 ### Known Limitations
 
