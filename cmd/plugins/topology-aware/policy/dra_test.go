@@ -4256,6 +4256,14 @@ func TestClaimMemoryPolicies(t *testing.T) {
 			nil,
 		},
 		{
+			"options of another request",
+			[]resourceapi.DeviceAllocationConfiguration{
+				draTestClaimConfig(own, `{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig",`+
+					`"cpuPriority":"low"}`, "c"),
+			},
+			nil,
+		},
+		{
 			"relative nodes are indices",
 			[]resourceapi.DeviceAllocationConfiguration{
 				draTestClaimConfig(own, `{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig",`+
@@ -4309,6 +4317,11 @@ func TestClaimConfigRefused(t *testing.T) {
 			"unknown field",
 			draTestClaimConfig(own, `{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig","irqAffinity":"none"}`),
 			`unknown field "irqAffinity"`,
+		},
+		{
+			"CPU priority",
+			draTestClaimConfig(own, `{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig","cpuPriority":"low"}`),
+			"cpuPriority is not implemented",
 		},
 		{
 			"CPU class",
