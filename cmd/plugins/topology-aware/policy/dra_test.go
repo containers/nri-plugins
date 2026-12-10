@@ -5494,3 +5494,167 @@ func TestRestoreClaimIrqAffinity(t *testing.T) {
 		t.Errorf("claim a has IRQ affinities %v after a restart, expected %v", got, expected)
 	}
 }
+
+// Test that the IRQs move to a claim's new CPUs when the claim moves. They
+// move back when the claim moves back.
+func TestMovedClaimIrqAffinity(t *testing.T) {
+	for _, undo := range []bool{false, true} {
+		t.Run(fmt.Sprintf("undo=%v", undo), func(t *testing.T) {
+			p, root := draTestIrqPolicy(t)
+			a := allocateClaimWithIrqs(t, p, "a", `{"claim":["*eth0*"]}`, draTestSocketResult(0, "4"))
+			busy := int(p.sys.CPU(idset.ID(a.List()[0])).NodeID())
+
+			allocateClaim(t, p, "b", draTestResult(busy, "4"))
+			moved := p.allocations.claims["a"].ExclusiveCPUs()
+			if moved.Equals(a) {
+				t.Fatalf("claim a did not move from CPUs %s", a)
+			}
+			if got := draTestIrqAffinityOf(t, root, 24); got != moved.String() {
+				t.Errorf("IRQ 24 has affinity %s after claim a moved, expected %s", got, moved)
+			}
+
+			if err := p.ReleaseClaim("b", undo); err != nil {
+				t.Fatalf("failed to release claim b: %v", err)
+			}
+			expected := moved
+			if undo {
+				expected = a
+			}
+			if got := draTestIrqAffinityOf(t, root, 24); got != expected.String() {
+				t.Errorf("IRQ 24 has affinity %s after releasing claim b, expected %s", got, expected)
+			}
+		})
+	}
+}
+
+// Test that a restart writes a claim's IRQ affinity again. A reconfiguration
+// writes it for the CPUs the policy may use after it. The test resets the
+// affinity before the restart, as a node reboot does.
+func TestClaimIrqAffinityRewritten(t *testing.T) {
+	sys := harness.NewMachine(t, draTestN4c16, harness.Host{})
+	root := draTestIrqProc(t)
+	dir := t.TempDir()
+	cfg := draTestConfig("", "cpuset:15")
+	p, err := draRestart(t, dir, sys, cfg)
+	if err != nil {
+		t.Fatalf("failed to set up policy: %v", err)
+	}
+	a := allocateClaimWithIrqs(t, p, "a", `{"mask":["*"]}`, draTestResult(1, "2"))
+	expected := p.allowed.Difference(a).String()
+
+	draTestResetIrqs(t, root)
+	p, err = draRestart(t, dir, sys, cfg)
+	if err != nil {
+		t.Fatalf("failed to restart policy: %v", err)
+	}
+	if err := p.Sync(nil, nil); err != nil {
+		t.Fatalf("failed to sync policy: %v", err)
+	}
+	if got := draTestIrqAffinityOf(t, root, 24); got != expected {
+		t.Errorf("IRQ 24 has affinity %s after a restart, expected %s", got, expected)
+	}
+
+	if err := p.Reconfigure(draTestConfig("cpuset:0-13,15", "cpuset:15")); err != nil {
+		t.Fatalf("failed to reconfigure policy: %v", err)
+	}
+	expected = p.allowed.Difference(a).String()
+	if p.allowed.Contains(14) {
+		t.Fatalf("CPU 14 is allowed after the reconfiguration")
+	}
+	if got := draTestIrqAffinityOf(t, root, 24); got != expected {
+		t.Errorf("IRQ 24 has affinity %s after a reconfiguration, expected %s", got, expected)
+	}
+}
+
+// Test that a restart keeps the IRQ affinity of a running container until
+// Sync. A claim and a container both claim IRQ 24. The restart restores only
+// the claim.
+func TestRestartIrqAffinityKeepsContainers(t *testing.T) {
+	sys := harness.NewMachine(t, draTestN4c16, harness.Host{})
+	root := draTestIrqProc(t)
+	dir := t.TempDir()
+	cfg := draTestConfig("", "cpuset:15")
+	p, err := draRestart(t, dir, sys, cfg)
+	if err != nil {
+		t.Fatalf("failed to set up policy: %v", err)
+	}
+	a := allocateClaimWithIrqs(t, p, "a", `{"claim":["*eth0*"]}`, draTestResult(1, "2"))
+	ctr := draTestContainer("ctr", v1.PodQOSGuaranteed, "1")
+	ctr.pod = &mockPod{
+		returnValueFotGetQOSClass: v1.PodQOSGuaranteed,
+		annotations:               map[string]string{keyIrqAffinity: `claim: ["*eth0*"]`},
+	}
+	if err := p.AllocateResources(ctr); err != nil {
+		t.Fatalf("failed to allocate container: %v", err)
+	}
+	grant, _ := p.allocations.getGrant("ctr")
+	expected := a.Union(grant.ExclusiveCPUs()).String()
+
+	p, err = draRestart(t, dir, sys, cfg)
+	if err != nil {
+		t.Fatalf("failed to restart policy: %v", err)
+	}
+	if got := draTestIrqAffinityOf(t, root, 24); got != expected {
+		t.Errorf("IRQ 24 has affinity %s after a restart, expected %s", got, expected)
+	}
+
+	if err := p.Sync([]cache.Container{ctr}, nil); err != nil {
+		t.Fatalf("failed to sync policy: %v", err)
+	}
+	grant, _ = p.allocations.getGrant("ctr")
+	expected = a.Union(grant.ExclusiveCPUs()).String()
+	if got := draTestIrqAffinityOf(t, root, 24); got != expected {
+		t.Errorf("IRQ 24 has affinity %s after a sync, expected %s", got, expected)
+	}
+}
+
+// Test that a reconfiguration writes the IRQ affinity for the CPUs the policy
+// may use after it, also when no claim has an IRQ affinity any more. It writes
+// no IRQ affinity if no claim ever had one.
+func TestReleasedClaimIrqAffinityRewritten(t *testing.T) {
+	p, root := draTestIrqPolicy(t)
+	if err := p.Reconfigure(draTestConfig("cpuset:0-13,15", "cpuset:15")); err != nil {
+		t.Fatalf("failed to reconfigure policy: %v", err)
+	}
+	if got := draTestIrqAffinityOf(t, root, 24); got != "0-15" {
+		t.Errorf("IRQ 24 has affinity %s without IRQ affinities, expected 0-15", got)
+	}
+
+	allocateClaimWithIrqs(t, p, "a", `{"mask":["*"]}`, draTestResult(1, "2"))
+	if err := p.ReleaseClaim("a", false); err != nil {
+		t.Fatalf("failed to release claim a: %v", err)
+	}
+	if err := p.Reconfigure(draTestConfig("cpuset:0-12,15", "cpuset:15")); err != nil {
+		t.Fatalf("failed to reconfigure policy: %v", err)
+	}
+	if p.allowed.Contains(13) {
+		t.Fatalf("CPU 13 is allowed after the reconfiguration")
+	}
+	if got := draTestIrqAffinityOf(t, root, 24); got != p.allowed.String() {
+		t.Errorf("IRQ 24 has affinity %s after a reconfiguration, expected %s", got, p.allowed)
+	}
+}
+
+// Test that a failed restart writes no IRQ affinity. Claim a has an IRQ
+// affinity. Claim b fills node 2. The restart reserves a CPU of claim b. So it
+// cannot restore claim b.
+func TestFailedRestartIrqAffinity(t *testing.T) {
+	sys := harness.NewMachine(t, draTestN4c16, harness.Host{})
+	root := draTestIrqProc(t)
+	dir := t.TempDir()
+	p, err := draRestart(t, dir, sys, draTestConfig("", "cpuset:15"))
+	if err != nil {
+		t.Fatalf("failed to set up policy: %v", err)
+	}
+	allocateClaimWithIrqs(t, p, "a", `{"mask":["*"]}`, draTestResult(1, "2"))
+	b := allocateClaim(t, p, "b", draTestResult(2, "4"))
+
+	draTestResetIrqs(t, root)
+	cfg := draTestConfig("", "cpuset:15,"+strconv.Itoa(b.List()[0]))
+	if _, err := draRestart(t, dir, sys, cfg); err == nil || !strings.Contains(err.Error(), "DRA claim b") {
+		t.Fatalf("got error %v, expected one naming claim b", err)
+	}
+	if got := draTestIrqAffinityOf(t, root, 24); got != "0-15" {
+		t.Errorf("IRQ 24 has affinity %s after a failed restart, expected 0-15", got)
+	}
+}
