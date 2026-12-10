@@ -124,8 +124,6 @@ func (p *policy) Setup(opts *policyapi.BackendOptions) error {
 	opt = cfg
 	defaultPrio = cfg.DefaultCPUPriority.Value()
 
-	defer p.applyIrqAffinity("setup")
-
 	if err := p.initialize(); err != nil {
 		return policyError("failed to initialize %s policy: %w", PolicyName, err)
 	}
@@ -141,7 +139,8 @@ func (p *policy) Setup(opts *policyapi.BackendOptions) error {
 	// Setup writes the CPU classes only when it succeeds. A failed setup
 	// would otherwise put the shared pool's class on the running claims'
 	// CPUs. PCT writes its CLOS associations at once, so this holds only for
-	// the other class settings.
+	// the other class settings. Setup writes no IRQ affinity, because the
+	// running containers have no grants until Sync. Sync writes it.
 	p.commitCpuClasses("setup")
 
 	log.Infof("***** default CPU priority is %s", defaultPrio)
@@ -200,6 +199,10 @@ func (p *policy) Sync(add []cache.Container, del []cache.Container) error {
 	}
 
 	p.checkAllocations("  <post-sync>")
+
+	// A Sync with no containers also writes the IRQ affinity of the claims
+	// restored after a restart.
+	p.applyIrqAffinity("sync")
 
 	return nil
 }
@@ -854,6 +857,25 @@ func (a *allocations) delGrant(ctrID string) (Grant, bool) {
 		}
 	}
 	return g, ok
+}
+
+// addClaim adds or replaces a DRA claim. A claim with an IRQ affinity counts
+// as an IRQ affinity change, because its CPUs may be new.
+func (a *allocations) addClaim(uid string, c *claim) {
+	a.claims[uid] = c
+	if c.irqs != nil {
+		a.irqCnt++
+	}
+}
+
+// delClaim deletes a DRA claim.
+func (a *allocations) delClaim(uid string) {
+	if c, ok := a.claims[uid]; ok {
+		delete(a.claims, uid)
+		if c.irqs != nil {
+			a.irqCnt++
+		}
+	}
 }
 
 func (a *allocations) irqState() int {

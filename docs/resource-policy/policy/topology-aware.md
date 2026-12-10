@@ -2024,8 +2024,9 @@ The policy sets the IRQ affinity when the kubelet prepares the claim. It
 applies until the claim is released, also while none of the claim's
 containers runs. A config with a `requests` list uses only the CPUs that those
 requests get. An IRQ that several claims or containers claim gets the CPUs of
-all of them. Masks and modes also work across claims and containers. The
-policy saves the IRQ affinity with the claim, so a restart keeps it. A claim
+all of them. Masks and modes also work across claims and containers. When a
+claim moves to other CPUs, its IRQs move with it. The policy saves the IRQ
+affinity with the claim. A restart and a reconfiguration set it again. A claim
 prepared again with another IRQ affinity fails.
 
 A claim's `irqAffinity` field has no `devices` field. The policy does not
