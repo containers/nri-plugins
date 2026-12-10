@@ -15,7 +15,6 @@
 package udev
 
 import (
-	"bufio"
 	"fmt"
 	"io"
 	"os"
@@ -33,6 +32,9 @@ type Event struct {
 	Devpath    string
 	Seqnum     string
 	Properties map[string]string
+	// Lost marks a loss event. It means that the kernel has dropped one
+	// or more events before it. A loss event has no other data.
+	Lost bool `json:",omitempty"`
 }
 
 const (
@@ -46,15 +48,32 @@ const (
 	PropertySeqnum = "SEQNUM"
 )
 
+const (
+	// receiveBufferSize is the socket receive buffer size that NewReader
+	// asks for. The buffer is large, so the kernel can queue a flood of
+	// events without dropping them. The buffer uses memory only for the
+	// queued events. systemd-udevd asks for the same size.
+	receiveBufferSize = 128 << 20
+
+	// maxEventSize is the EventReader's read buffer size. The kernel puts
+	// at most 2 KiB of properties in an event, so an event fits in the
+	// buffer.
+	maxEventSize = 8192
+)
+
 var (
 	log = logger.Get("udev")
+
+	// recvfrom reads from a socket. Tests replace it with a fake.
+	recvfrom = syscall.Recvfrom
 )
 
 // Reader implements an io.ReadCloser for reading raw event data from
 // the udev netlink socket.
 type Reader struct {
-	sock   int
-	closed bool
+	sock     int
+	closed   bool
+	overflow bool
 }
 
 // NewReader creates a new io.ReadCloser for reading raw udev event data.
@@ -75,29 +94,52 @@ func NewReader() (*Reader, error) {
 		return nil, fmt.Errorf("failed to bind udev reader: %w", err)
 	}
 
+	// Only a process with CAP_NET_ADMIN can use SO_RCVBUFFORCE. Other
+	// processes get at most net.core.rmem_max bytes with SO_RCVBUF.
+	if syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUFFORCE, receiveBufferSize) != nil {
+		syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, receiveBufferSize) // nolint:errcheck
+	}
+
 	return &Reader{sock: fd}, nil
 }
 
-// Read implements the io.Reader interface.
+// Read implements the io.Reader interface. Each call reads one event. If
+// the kernel has dropped events, Read first returns the events that the
+// kernel queued before the drops. Then it returns 0 and no error.
 func (r *Reader) Read(p []byte) (int, error) {
-	if r.closed {
-		return 0, io.EOF
+	for !r.closed {
+		// After an overflow, the kernel drops every new event until the
+		// socket receive buffer is empty. Read reports the loss only
+		// after that, so the report comes after the last dropped event.
+		// With MSG_DONTWAIT, a read fails with EAGAIN on an empty buffer.
+		flags := 0
+		if r.overflow {
+			flags = syscall.MSG_DONTWAIT
+		}
+
+		n, _, err := recvfrom(r.sock, p, flags)
+		switch {
+		case err == syscall.ENOBUFS && r.overflow:
+			// The kernel reports a new overflow only after the buffer
+			// has been empty, so the previous loss is over. Report it
+			// now, because new events may fill the buffer again before
+			// any read finds it empty.
+			log.Warnf("udev ran out of buffer space (was dropping events)")
+			return 0, nil
+		case err == syscall.ENOBUFS:
+			r.overflow = true
+		case err == syscall.EAGAIN && r.overflow:
+			r.overflow = false
+			log.Warnf("udev ran out of buffer space (was dropping events)")
+			return 0, nil
+		case err != nil:
+			return 0, err
+		default:
+			return n, nil
+		}
 	}
 
-	n, err := syscall.Read(r.sock, p)
-
-	// allow wrapping Reader in a bufio.Reader, which would panic on n < 0
-	if n == -1 {
-		n = 0
-	}
-
-	// TODO(klihub): make this controllable using an option ?
-	if err == syscall.ENOBUFS {
-		log.Warnf("udev ran out of buffer space (was dropping events)")
-		err = nil
-	}
-
-	return n, err
+	return 0, io.EOF
 }
 
 // Close implements the io.Closer interface.
@@ -112,8 +154,8 @@ func (r *Reader) Close() error {
 
 // EventReader reads udev events.
 type EventReader struct {
-	r io.ReadCloser
-	b *bufio.Reader
+	r   io.ReadCloser
+	buf []byte
 }
 
 // NewEventReader creates a new udev event reader.
@@ -124,49 +166,57 @@ func NewEventReader() (*EventReader, error) {
 	}
 
 	return &EventReader{
-		r: r,
-		b: bufio.NewReader(r),
+		r:   r,
+		buf: make([]byte, maxEventSize),
 	}, nil
 }
 
 // NewEventReaderFromReader creates a new udev event reader from an existing
 // io.ReadCloser. This can be used to generate synthetic events for testing.
+// Like a Reader, r must return one event at each Read. After a loss, r
+// must return 0 and no error.
 func NewEventReaderFromReader(r io.ReadCloser) *EventReader {
 	return &EventReader{
-		r: r,
-		b: bufio.NewReader(r),
+		r:   r,
+		buf: make([]byte, maxEventSize),
 	}
 }
 
-// Read reads a udev event, blocking until one is available.
+// Read reads a udev event, blocking until one is available. After a loss,
+// Read returns a loss event (see Event.Lost). Read skips malformed events.
 func (r *EventReader) Read() (*Event, error) {
-	e := &Event{
-		Properties: map[string]string{},
-	}
-
-	hdr, err := r.b.ReadString(0)
-	if err != nil {
-		return nil, err
-	}
-	if len(hdr) > 0 {
-		hdr = hdr[:len(hdr)-1]
-	}
-
-	e.Header = hdr
 	for {
-		next, err := r.b.ReadString(0)
+		n, err := r.r.Read(r.buf)
 		if err != nil {
 			return nil, err
 		}
-
-		kv := strings.SplitN(next, "=", 2)
-		if len(kv) != 2 {
-			return nil, fmt.Errorf("failed to read udev event: unknown format")
+		if n == 0 {
+			return &Event{Lost: true, Properties: map[string]string{}}, nil
 		}
 
-		k, v := kv[0], kv[1]
-		if len(v) > 0 {
-			v = v[:len(v)-1]
+		e, err := parseEvent(r.buf[:n])
+		if err != nil {
+			log.Warnf("skipping malformed udev event: %v", err)
+			continue
+		}
+		return e, nil
+	}
+}
+
+// parseEvent returns the event in the datagram b. The datagram starts with
+// a header. The properties follow as KEY=VALUE strings. A NUL byte ends
+// the header and each property.
+func parseEvent(b []byte) (*Event, error) {
+	fields := strings.Split(strings.TrimSuffix(string(b), "\x00"), "\x00")
+	e := &Event{
+		Header:     fields[0],
+		Properties: map[string]string{},
+	}
+
+	for _, kv := range fields[1:] {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			return nil, fmt.Errorf("unknown format %q", kv)
 		}
 		e.Properties[k] = v
 
@@ -179,9 +229,10 @@ func (r *EventReader) Read() (*Event, error) {
 			e.Subsystem = v
 		case PropertySeqnum:
 			e.Seqnum = v
-			return e, nil
 		}
 	}
+
+	return e, nil
 }
 
 // Close closes the reader.

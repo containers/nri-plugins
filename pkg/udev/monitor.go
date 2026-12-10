@@ -17,6 +17,7 @@ package udev
 import (
 	"fmt"
 	"path"
+	"sync"
 )
 
 // MonitorOption is an opaque option which can be applied to a Monitor.
@@ -47,6 +48,8 @@ type Monitor struct {
 	r        *EventReader
 	filters  []map[string]string
 	globbers []map[string]string
+	stop     chan struct{}
+	stopOnce sync.Once
 }
 
 // NewMonitor creates an udev monitor with the given options.
@@ -57,7 +60,8 @@ func NewMonitor(options ...MonitorOption) (*Monitor, error) {
 	}
 
 	m := &Monitor{
-		r: r,
+		r:    r,
+		stop: make(chan struct{}),
 	}
 
 	for _, o := range options {
@@ -80,44 +84,43 @@ func (m *Monitor) Start(events chan *Event) {
 
 // Stop stops event monitoring.
 func (m *Monitor) Stop() error {
+	m.stopOnce.Do(func() { close(m.stop) })
 	return m.r.Close()
 }
 
 func (m *Monitor) reader(events chan<- *Event) {
+	defer close(events)
+
 	for {
 		evt, err := m.r.Read()
 		if err != nil {
 			log.Errorf("failed to read udev event: %v", err)
 			m.r.Close() // nolint:errcheck
-			close(events)
 			return
 		}
 
-		events <- evt
+		select {
+		case events <- evt:
+		case <-m.stop:
+			return
+		}
 	}
 }
 
 func (m *Monitor) filterer(unfiltered <-chan *Event, filtered chan<- *Event) {
-	var stuck bool
+	defer close(filtered)
 
 	for evt := range unfiltered {
-		if !m.filter(evt) {
+		if !evt.Lost && !m.filter(evt) {
 			continue
 		}
 
+		// This send blocks while the receiver is slow, so new events
+		// wait in the socket receive buffer. Stop ends the wait.
 		select {
 		case filtered <- evt:
-			if stuck {
-				log.Warnf("receiver reading again, delivering udev events (%s %s)...",
-					evt.Subsystem, evt.Action)
-				stuck = false
-			}
-		default:
-			if !stuck {
-				log.Warnf("receiver stuck, dropping udev events (%s %s)...",
-					evt.Subsystem, evt.Action)
-				stuck = true
-			}
+		case <-m.stop:
+			return
 		}
 	}
 }
