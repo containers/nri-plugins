@@ -249,6 +249,8 @@ type cachedGrant struct {
 	MemoryPolicies []*cfgapi.MemoryPolicy `json:",omitempty"`
 	// CPUClasses are the claim results' CPU classes.
 	CPUClasses []string `json:",omitempty"`
+	// IrqAffinities are the claim results' IRQ affinities.
+	IrqAffinities []*IrqAffinity `json:",omitempty"`
 }
 
 func newCachedGrant(cg Grant) *cachedGrant {
@@ -333,6 +335,7 @@ func (a *allocations) MarshalJSON() ([]byte, error) {
 		ccg.Memory = c.memory
 		ccg.MemoryPolicies = c.mpols
 		ccg.CPUClasses = c.classes
+		ccg.IrqAffinities = c.irqs
 		cgrants[keyClaimPrefix+uid] = ccg
 	}
 
@@ -366,7 +369,8 @@ func (a *allocations) UnmarshalJSON(data []byte) error {
 			a.grants[id] = g
 			continue
 		}
-		c := &claim{Grant: g, memory: ccg.Memory, mpols: ccg.MemoryPolicies, classes: ccg.CPUClasses}
+		c := &claim{Grant: g, memory: ccg.Memory, mpols: ccg.MemoryPolicies, classes: ccg.CPUClasses,
+			irqs: ccg.IrqAffinities}
 		for _, value := range ccg.Results {
 			cpus, err := cpuset.Parse(value)
 			if err != nil {

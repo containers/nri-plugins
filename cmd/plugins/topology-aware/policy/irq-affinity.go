@@ -16,6 +16,7 @@ package topologyaware
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 
 	"github.com/containers/nri-plugins/pkg/irq"
@@ -45,22 +46,36 @@ func parseIrqAffinity(raw []byte) (*IrqAffinity, error) {
 	if err := yaml.Unmarshal(raw, parsed); err != nil {
 		return nil, fmt.Errorf("invalid IRQ affinity %q: %w", string(raw), err)
 	}
-	switch parsed.Mode {
-	case "":
-		parsed.Mode = IrqModeDefault
-	case IrqClaimFirst, IrqMaskFirst:
-	default:
-		return nil, fmt.Errorf("invalid IRQ affinity mode %q (valid modes: %v)", parsed.Mode,
-			[]IrqMode{IrqMaskFirst, IrqClaimFirst})
-	}
-
-	if _, err := irq.ValidateReferencedInterrupts(
-		append(append([]string{}, parsed.Claim...), parsed.Mask...),
-	); err != nil {
+	if err := parsed.validate(); err != nil {
 		return nil, err
 	}
 
 	return parsed, nil
+}
+
+// validate sets the default mode for an empty mode. It returns an error for
+// an unknown mode or a pattern that matches an IRQ we may not control.
+func (a *IrqAffinity) validate() error {
+	switch a.Mode {
+	case "":
+		a.Mode = IrqModeDefault
+	case IrqClaimFirst, IrqMaskFirst:
+	default:
+		return fmt.Errorf("invalid IRQ affinity mode %q (valid modes: %v)", a.Mode,
+			[]IrqMode{IrqMaskFirst, IrqClaimFirst})
+	}
+
+	_, err := irq.ValidateReferencedInterrupts(append(append([]string{}, a.Claim...), a.Mask...))
+	return err
+}
+
+// sameIrqAffinity reports whether two IRQ affinities are the same. Two nil
+// affinities are the same.
+func sameIrqAffinity(a, b *IrqAffinity) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Mode == b.Mode && slices.Equal(a.Claim, b.Claim) && slices.Equal(a.Mask, b.Mask)
 }
 
 func addIrqAffinityForHints(a *IrqAffinity, hints topology.Hints) error {
@@ -106,33 +121,54 @@ func addIrqAffinityForHints(a *IrqAffinity, hints topology.Hints) error {
 	return nil
 }
 
-func (p *policy) irqCpus(hwIrq *irq.Irq) (preMask, claim, mask cpuset.CPUSet) {
-	preMask, claim, mask = cpuset.New(), cpuset.New(), cpuset.New()
+// irqUser is a container or a DRA claim result with an IRQ affinity, and the
+// CPUs the affinity applies to.
+type irqUser struct {
+	name string
+	irqs *IrqAffinity
+	cpus cpuset.CPUSet
+}
+
+// irqUsers returns the containers and the DRA claim results that have an IRQ
+// affinity and CPUs for it.
+func (p *policy) irqUsers() []irqUser {
+	var users []irqUser
 	for _, g := range p.allocations.grants {
-		irqs := g.IrqAffinity()
-		switch {
-		case irqs == nil:
-			continue
-		case g.ExclusiveCPUs().IsEmpty():
-			continue
+		if irqs := g.IrqAffinity(); irqs != nil && !g.ExclusiveCPUs().IsEmpty() {
+			users = append(users, irqUser{g.GetContainer().PrettyName(), irqs, g.ExclusiveCPUs()})
 		}
-		for _, c := range irqs.Claim {
+	}
+	for uid, c := range p.allocations.claims {
+		for i, irqs := range c.irqs {
+			if irqs != nil && i < len(c.results) && !c.results[i].IsEmpty() {
+				users = append(users, irqUser{fmt.Sprintf("DRA claim %s result %d", uid, i), irqs, c.results[i]})
+			}
+		}
+	}
+	return users
+}
+
+// irqCpus returns the CPUs of users that pre-mask, claim and mask the IRQ.
+func irqCpus(hwIrq *irq.Irq, users []irqUser) (preMask, claim, mask cpuset.CPUSet) {
+	preMask, claim, mask = cpuset.New(), cpuset.New(), cpuset.New()
+	for _, u := range users {
+		for _, c := range u.irqs.Claim {
 			if !hwIrq.Match(c) {
 				continue
 			}
-			claim = claim.Union(g.ExclusiveCPUs())
-			log.Debugf("irq: %s claims %s", g.GetContainer().PrettyName(), hwIrq.String())
+			claim = claim.Union(u.cpus)
+			log.Debugf("irq: %s claims %s", u.name, hwIrq.String())
 		}
-		for _, m := range irqs.Mask {
+		for _, m := range u.irqs.Mask {
 			if !hwIrq.Match(m) {
 				continue
 			}
-			if irqs.Mode == IrqClaimFirst {
-				preMask = preMask.Union(g.ExclusiveCPUs())
-				log.Debugf("irq: %s pre-masks %s", g.GetContainer().PrettyName(), hwIrq.String())
+			if u.irqs.Mode == IrqClaimFirst {
+				preMask = preMask.Union(u.cpus)
+				log.Debugf("irq: %s pre-masks %s", u.name, hwIrq.String())
 			} else {
-				mask = mask.Union(g.ExclusiveCPUs())
-				log.Debugf("irq: %s masks %s", g.GetContainer().PrettyName(), hwIrq.String())
+				mask = mask.Union(u.cpus)
+				log.Debugf("irq: %s masks %s", u.name, hwIrq.String())
 			}
 		}
 	}
@@ -155,6 +191,7 @@ func (p *policy) applyIrqAffinity(user string) {
 		return
 	}
 
+	users := p.irqUsers()
 	for _, hwIrq := range hwIrqs {
 		current, err := hwIrq.AffinityCpus()
 		if err != nil {
@@ -162,7 +199,7 @@ func (p *policy) applyIrqAffinity(user string) {
 			continue
 		}
 
-		preMask, claim, mask := p.irqCpus(hwIrq)
+		preMask, claim, mask := irqCpus(hwIrq, users)
 
 		if both := claim.Intersection(mask); !both.IsEmpty() {
 			log.Warnf("%s: both claimed and masked for cpus %s, will give claims priority",
