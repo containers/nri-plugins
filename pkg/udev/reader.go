@@ -15,7 +15,6 @@
 package udev
 
 import (
-	"bufio"
 	"fmt"
 	"io"
 	"os"
@@ -33,6 +32,12 @@ type Event struct {
 	Devpath    string
 	Seqnum     string
 	Properties map[string]string
+	// Lost is true in a loss event, which tells that events were lost
+	// before it. The kernel drops events when the socket receive buffer is
+	// full, and the reader skips malformed events. The other fields of a
+	// loss event are empty. Because the lost events can be of any kind, the
+	// receiver should re-read the state that it follows.
+	Lost bool `json:",omitempty"`
 }
 
 const (
@@ -46,6 +51,20 @@ const (
 	PropertySeqnum = "SEQNUM"
 )
 
+const (
+	// receiveBufferSize is the socket receive buffer size that a Reader
+	// requests. The kernel queues events in this buffer until they are
+	// read, and drops the events that do not fit. When the kernel creates
+	// a network device, it can send several events per CPU at once, and
+	// each event takes about 1 KiB of the buffer. systemd-udevd requests
+	// the same size. The buffer takes memory only while events are queued.
+	receiveBufferSize = 128 << 20
+
+	// maxEventSize is the largest event that an EventReader parses. The
+	// header "action@devpath" and 2 KiB of properties fit in it.
+	maxEventSize = 8192
+)
+
 var (
 	log = logger.Get("udev")
 )
@@ -53,8 +72,9 @@ var (
 // Reader implements an io.ReadCloser for reading raw event data from
 // the udev netlink socket.
 type Reader struct {
-	sock   int
-	closed bool
+	sock     int
+	closed   bool
+	overflow bool
 }
 
 // NewReader creates a new io.ReadCloser for reading raw udev event data.
@@ -75,29 +95,48 @@ func NewReader() (*Reader, error) {
 		return nil, fmt.Errorf("failed to bind udev reader: %w", err)
 	}
 
+	// SO_RCVBUFFORCE needs CAP_NET_ADMIN. Without it, net.core.rmem_max
+	// limits SO_RCVBUF.
+	if syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUFFORCE, receiveBufferSize) != nil {
+		syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, receiveBufferSize) // nolint:errcheck
+	}
+
 	return &Reader{sock: fd}, nil
 }
 
-// Read implements the io.Reader interface.
+// Read implements the io.Reader interface. It reads one event, and drops
+// the part that does not fit in p. If the kernel dropped events, Read
+// returns the events that the kernel queued before the loss, and then logs
+// the loss and returns 0 and no error. Read reports the loss only when the
+// queue is empty, because until then the kernel drops every new event.
 func (r *Reader) Read(p []byte) (int, error) {
-	if r.closed {
-		return 0, io.EOF
+	for !r.closed {
+		flags := syscall.MSG_TRUNC
+		if r.overflow {
+			flags |= syscall.MSG_DONTWAIT
+		}
+		n, from, err := syscall.Recvfrom(r.sock, p, flags)
+		switch {
+		case err == syscall.EINTR:
+			continue
+		case err == syscall.ENOBUFS:
+			r.overflow = true
+			continue
+		case err == syscall.EAGAIN && r.overflow:
+			r.overflow = false
+			log.Warnf("lost udev events, because the socket receive buffer overflowed")
+			return 0, nil
+		case err != nil:
+			return 0, err
+		}
+		// The kernel sends events with port id 0. A root process can send
+		// messages to the event group too, but they are not events.
+		if nl, ok := from.(*syscall.SockaddrNetlink); !ok || nl.Pid != 0 {
+			continue
+		}
+		return min(n, len(p)), nil
 	}
-
-	n, err := syscall.Read(r.sock, p)
-
-	// allow wrapping Reader in a bufio.Reader, which would panic on n < 0
-	if n == -1 {
-		n = 0
-	}
-
-	// TODO(klihub): make this controllable using an option ?
-	if err == syscall.ENOBUFS {
-		log.Warnf("udev ran out of buffer space (was dropping events)")
-		err = nil
-	}
-
-	return n, err
+	return 0, io.EOF
 }
 
 // Close implements the io.Closer interface.
@@ -112,8 +151,8 @@ func (r *Reader) Close() error {
 
 // EventReader reads udev events.
 type EventReader struct {
-	r io.ReadCloser
-	b *bufio.Reader
+	r   io.ReadCloser
+	buf []byte
 }
 
 // NewEventReader creates a new udev event reader.
@@ -124,64 +163,69 @@ func NewEventReader() (*EventReader, error) {
 	}
 
 	return &EventReader{
-		r: r,
-		b: bufio.NewReader(r),
+		r:   r,
+		buf: make([]byte, maxEventSize),
 	}, nil
 }
 
 // NewEventReaderFromReader creates a new udev event reader from an existing
 // io.ReadCloser. This can be used to generate synthetic events for testing.
+// Like a Reader, r must return one event at each Read, or 0 and no error
+// after a loss.
 func NewEventReaderFromReader(r io.ReadCloser) *EventReader {
 	return &EventReader{
-		r: r,
-		b: bufio.NewReader(r),
+		r:   r,
+		buf: make([]byte, maxEventSize),
 	}
 }
 
-// Read reads a udev event, blocking until one is available.
+// Read reads a udev event, blocking until one is available. After a loss,
+// and for a malformed event, Read returns a loss event (see Event.Lost).
 func (r *EventReader) Read() (*Event, error) {
-	e := &Event{
-		Properties: map[string]string{},
-	}
-
-	hdr, err := r.b.ReadString(0)
+	n, err := r.r.Read(r.buf)
 	if err != nil {
 		return nil, err
 	}
-	if len(hdr) > 0 {
-		hdr = hdr[:len(hdr)-1]
-	}
-
-	e.Header = hdr
-	for {
-		next, err := r.b.ReadString(0)
-		if err != nil {
-			return nil, err
-		}
-
-		kv := strings.SplitN(next, "=", 2)
-		if len(kv) != 2 {
-			return nil, fmt.Errorf("failed to read udev event: unknown format")
-		}
-
-		k, v := kv[0], kv[1]
-		if len(v) > 0 {
-			v = v[:len(v)-1]
-		}
-		e.Properties[k] = v
-
-		switch k {
-		case PropertyAction:
-			e.Action = v
-		case PropertyDevpath:
-			e.Devpath = v
-		case PropertySubsystem:
-			e.Subsystem = v
-		case PropertySeqnum:
-			e.Seqnum = v
+	if n > 0 {
+		e, err := parseEvent(r.buf[:n])
+		if err == nil {
 			return e, nil
 		}
+		log.Warnf("skipped a malformed udev event: %v", err)
 	}
+	return &Event{Lost: true, Properties: map[string]string{}}, nil
+}
+
+// parseEvent returns the event in the datagram b. The datagram has the
+// header "action@devpath" and the properties "KEY=VALUE", each followed by
+// a NUL byte.
+func parseEvent(b []byte) (*Event, error) {
+	fields := strings.Split(string(b), "\x00")
+	if !strings.Contains(fields[0], "@") {
+		return nil, fmt.Errorf("invalid header %q", fields[0])
+	}
+
+	e := &Event{
+		Header:     fields[0],
+		Properties: map[string]string{},
+	}
+	for _, field := range fields[1:] {
+		if field == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(field, "=")
+		if !ok || k == "" {
+			return nil, fmt.Errorf("invalid property %q in %q", field, e.Header)
+		}
+		e.Properties[k] = v
+	}
+
+	e.Action = e.Properties[PropertyAction]
+	e.Devpath = e.Properties[PropertyDevpath]
+	e.Subsystem = e.Properties[PropertySubsystem]
+	e.Seqnum = e.Properties[PropertySeqnum]
+
+	return e, nil
 }
 
 // Close closes the reader.

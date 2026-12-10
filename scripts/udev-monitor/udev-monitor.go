@@ -42,6 +42,10 @@ func main() {
 	m.Start(events)
 
 	for evt := range events {
+		if evt.Lost {
+			log.Warnf("lost events")
+			continue
+		}
 		dump(evt)
 	}
 }
