@@ -122,10 +122,11 @@ var draDriverName = dra.DriverName(PolicyName)
 
 // claim is a DRA claim we allocated. It has a grant with all of its CPUs. For
 // each allocation result, in result order, it has the CPUs, the device, the
-// memory, the memory policy and the CPU class. memory is nil if no result is
-// on a memory device. mpols is nil if no result has a memory policy. classes
-// is nil if no result has a CPU class. moves are the claims allocating it
-// moved to other CPUs, by UID. They are not saved.
+// memory, the memory policy, the CPU class and the CPU priority. memory is nil
+// if no result is on a memory device. mpols is nil if no result has a memory
+// policy. classes is nil if no result has a CPU class. prios is nil if no
+// result has a CPU priority. moves are the claims allocating it moved to other
+// CPUs, by UID. They are not saved.
 type claim struct {
 	Grant
 	results []cpuset.CPUSet
@@ -133,6 +134,7 @@ type claim struct {
 	memory  []claimMemory
 	mpols   []*cfgapi.MemoryPolicy
 	classes []string
+	prios   []string
 	moves   map[string]claimMove
 }
 
@@ -149,6 +151,15 @@ func (c *claim) memorySize(i int) int64 {
 		return 0
 	}
 	return c.memory[i].Size
+}
+
+// prio returns the CPU priority of the claim result i. It is empty for the
+// default priority.
+func (c *claim) prio(i int) string {
+	if i >= len(c.prios) {
+		return ""
+	}
+	return c.prios[i]
 }
 
 // cpus returns the CPUs of the claim's results.
@@ -612,7 +623,8 @@ func (p *policy) AllocateClaim(
 	if err != nil {
 		return nil, fmt.Errorf("claim %s: %w", uid, err)
 	}
-	if err := checkClaimOptions(results, configs); err != nil {
+	prios, err := claimCPUPriorities(reqs, results, configs)
+	if err != nil {
 		return nil, fmt.Errorf("claim %s: %w", uid, err)
 	}
 
@@ -628,6 +640,7 @@ func (p *policy) AllocateClaim(
 		}
 		c.mpols = mpols
 		c.classes = classes
+		c.prios = prios
 		p.allocations.claims[uid] = c
 		p.useClaimClasses(uid, c)
 		p.repinHolders(slices.Sorted(maps.Keys(c.moves)))
@@ -645,6 +658,9 @@ func (p *policy) AllocateClaim(
 	}
 	if !slices.Equal(c.classes, classes) {
 		return nil, fmt.Errorf("claim %s holds CPU classes %q, but its configs give %q", uid, c.classes, classes)
+	}
+	if !slices.Equal(c.prios, prios) {
+		return nil, fmt.Errorf("claim %s holds CPU priorities %q, but its configs give %q", uid, c.prios, prios)
 	}
 
 	// Containers find their CPUs in the resources we export to them.
@@ -934,25 +950,48 @@ func (p *policy) claimCPUClasses(reqs []draRequest, results []resourceapi.Device
 	return classes, nil
 }
 
-// checkClaimOptions fails if a config for a claim result sets an option that
-// is not implemented yet.
-func checkClaimOptions(results []resourceapi.DeviceRequestAllocationResult,
-	configs []resourceapi.DeviceAllocationConfiguration) error {
+// claimCPUPriorities returns each claim result's CPU priority, or nil if no
+// result has one. It also sets the priority of each request. A later config
+// overrides an earlier one.
+func claimCPUPriorities(reqs []draRequest, results []resourceapi.DeviceRequestAllocationResult,
+	configs []resourceapi.DeviceAllocationConfiguration) ([]string, error) {
+	var prios []string
 	for i, config := range configs {
 		cfg, err := decodeClaimConfig(config.Opaque.Parameters.Raw)
 		if err != nil {
-			return fmt.Errorf("config %d: %w", i, err)
+			return nil, fmt.Errorf("config %d: %w", i, err)
 		}
-		if !slices.ContainsFunc(results, func(r resourceapi.DeviceRequestAllocationResult) bool {
-			return configApplies(config.Requests, r.Request)
-		}) {
+		if cfg.CPUPriority == "" {
 			continue
 		}
-		if cfg.CPUPriority != "" {
-			return fmt.Errorf("config %d: cpuPriority is not implemented", i)
+		for j, r := range results {
+			if !configApplies(config.Requests, r.Request) {
+				continue
+			}
+			if reqs[j].memory != nil {
+				return nil, fmt.Errorf("config %d: CPU priority %q for result %d on memory device %s",
+					i, cfg.CPUPriority, j, r.Device)
+			}
+			if _, ok := cpuPrioByName[cfg.CPUPriority]; !ok {
+				return nil, fmt.Errorf("config %d: unknown CPU priority %q", i, cfg.CPUPriority)
+			}
+			if prios == nil {
+				prios = make([]string, len(results))
+			}
+			prios[j] = cfg.CPUPriority
+			reqs[j].prio = cfg.CPUPriority
 		}
 	}
-	return nil
+	return prios, nil
+}
+
+// draCPUPrio returns the CPU priority of the given name, or the default
+// priority for an empty name.
+func draCPUPrio(name string) cpuPrio {
+	if prio, ok := cpuPrioByName[name]; ok {
+		return prio
+	}
+	return defaultPrio
 }
 
 // useClaimClasses sets each claim result's CPU class on the result's CPUs.
@@ -1033,13 +1072,15 @@ func (p *policy) applyMemoryPolicy(c cache.Container, mpol *cfgapi.MemoryPolicy,
 
 // draRequest is what one allocation result requests. A result on a CPU device
 // requests CPUs. A result on a memory device requests bytes. memory is the
-// group of the memory device. It is nil for a CPU device.
+// group of the memory device. It is nil for a CPU device. prio is the priority
+// of the CPUs to prefer. It is empty for the default priority.
 type draRequest struct {
 	device     string
 	deviceCPUs cpuset.CPUSet
 	cpus       int
 	memory     *draMemGroup
 	bytes      int64
+	prio       string
 }
 
 // draRequests translates claim allocation results into draRequests. held is
@@ -1211,7 +1252,7 @@ func (p *policy) moveClaimsOff(box, target cpuset.CPUSet, n int, taken cpuset.CP
 				continue
 			}
 			// A result gives up only as many CPUs as are still needed.
-			give, replace := p.moveResult(c.devices[i], c.results[i], box, target, n, taken, moved)
+			give, replace := p.moveResult(c.devices[i], c.prio(i), c.results[i], box, target, n, taken, moved)
 			if give.IsEmpty() {
 				continue
 			}
@@ -1220,7 +1261,7 @@ func (p *policy) moveClaimsOff(box, target cpuset.CPUSet, n int, taken cpuset.CP
 			c = p.allocations.claims[uid]
 			// The claim keeps its own moves, which a failed prepare still undoes.
 			next := &claim{results: slices.Clone(c.results), devices: c.devices, memory: c.memory, mpols: c.mpols,
-				classes: c.classes, moves: c.moves}
+				classes: c.classes, prios: c.prios, moves: c.moves}
 			next.results[i] = c.results[i].Difference(give).Union(replace)
 			if p.swapClaim(uid, c, next) {
 				if _, ok := moved[uid]; !ok {
@@ -1236,15 +1277,16 @@ func (p *policy) moveClaimsOff(box, target cpuset.CPUSet, n int, taken cpuset.CP
 // target, and as many other CPUs of the device outside box to replace them
 // with, none of them in taken. If too few of those are free, it first moves
 // claims on larger devices off them. The replacing CPUs leave the free CPUs of
-// target free. It returns no CPUs if none are free.
-func (p *policy) moveResult(device string, held, box, target cpuset.CPUSet, n int,
+// target free. It returns no CPUs if none are free. The result keeps the CPUs
+// of its priority prio and gets new CPUs of that priority if it can.
+func (p *policy) moveResult(device, prio string, held, box, target cpuset.CPUSet, n int,
 	taken cpuset.CPUSet, moved map[string]*claim) (cpuset.CPUSet, cpuset.CPUSet) {
 	give := held.Intersection(target)
 	if give.IsEmpty() {
 		return cpuset.New(), cpuset.New()
 	}
 	deviceCPUs, _ := p.draDeviceCPUs(device)
-	other := draRequest{device: device, deviceCPUs: deviceCPUs.Difference(box)}
+	other := draRequest{device: device, deviceCPUs: deviceCPUs.Difference(box), prio: prio}
 	// Taking the free CPUs of target here keeps the CPUs of other from using
 	// up the spare CPUs of shared containers which target needs.
 	taken = taken.Union(p.availableCPUs(target, taken))
@@ -1259,7 +1301,7 @@ func (p *policy) moveResult(device string, held, box, target cpuset.CPUSet, n in
 
 	if other.cpus < give.Size() {
 		// The CPUs the result keeps stay together.
-		if _, err := p.cpuAllocator.ReleaseCpus(&give, other.cpus, defaultPrio.Option()); err != nil {
+		if _, err := p.cpuAllocator.ReleaseCpus(&give, other.cpus, draCPUPrio(prio).Option()); err != nil {
 			log.Errorf("device %s: failed to pick CPUs to move off %s: %v", device, target, err)
 			return cpuset.New(), cpuset.New()
 		}
@@ -1366,7 +1408,7 @@ func (p *policy) moveClaim(uid string, c *claim, why error) error {
 				why, c.devices[i], i, cpus)
 		}
 		old = old.Union(cpus)
-		reqs = append(reqs, draRequest{device: c.devices[i], deviceCPUs: deviceCPUs, cpus: cpus.Size()})
+		reqs = append(reqs, draRequest{device: c.devices[i], deviceCPUs: deviceCPUs, cpus: cpus.Size(), prio: c.prio(i)})
 	}
 
 	// No container runs on the claims yet, so moved claims need no repinning.
@@ -1377,6 +1419,7 @@ func (p *policy) moveClaim(uid string, c *claim, why error) error {
 	moved.memory = c.memory
 	moved.mpols = c.mpols
 	moved.classes = c.classes
+	moved.prios = c.prios
 	p.allocations.claims[uid] = moved
 	p.useClaimClasses(uid, moved)
 	log.Warnf("%v, moved it from CPUs %s to %s", why, old, moved.ExclusiveCPUs())
@@ -1498,9 +1541,11 @@ func (p *policy) releaseClaimMemory(uid string, c *claim) {
 // pickCPUs returns as many free CPUs of the device as the request asks for,
 // none of them in taken, close together: of one pool or NUMA node of the
 // device when one has enough, and two CPUs are the two threads of one core.
+// It prefers CPUs of the request's priority.
 func (p *policy) pickCPUs(req draRequest, taken cpuset.CPUSet) (cpuset.CPUSet, error) {
+	prio := draCPUPrio(req.prio)
 	top := p.poolForCPUs(req.deviceCPUs)
-	from, err := p.claimableCPUs(top, req.deviceCPUs, taken)
+	from, err := p.claimableCPUs(top, req.deviceCPUs, taken, prio)
 	if err != nil {
 		return cpuset.New(), fmt.Errorf("device %s: %w", req.device, err)
 	}
@@ -1509,17 +1554,30 @@ func (p *policy) pickCPUs(req draRequest, taken cpuset.CPUSet) (cpuset.CPUSet, e
 			req.device, req.cpus, from.Size())
 	}
 
-	// Of the deepest pools with enough free CPUs, the one with the fewest gets
-	// the request, which leaves the larger ones to requests which need them.
+	// prioFit counts the CPUs of the request's priority, up to the number of
+	// CPUs the request asks for.
+	prioCPUs := p.cpuAllocator.GetCPUPriorities()[prio]
+	prioFit := func(cpus cpuset.CPUSet) int {
+		return min(req.cpus, cpus.Intersection(prioCPUs).Size())
+	}
+
+	// Of the pools with enough free CPUs, those with the most CPUs of the
+	// request's priority win. Of these, the deepest pool with the fewest free
+	// CPUs gets the request, which leaves the larger ones to requests which
+	// need them.
 	fit, fitCPUs := top, from
 	visit := func(pool Node) bool {
-		cpus, poolErr := p.claimableCPUs(pool, req.deviceCPUs, taken)
+		cpus, poolErr := p.claimableCPUs(pool, req.deviceCPUs, taken, prio)
 		if poolErr != nil {
 			err = poolErr
 			return true
 		}
+		if cpus.Size() < req.cpus {
+			return false
+		}
+		more := prioFit(cpus) - prioFit(fitCPUs)
 		deeper := pool.RootDistance() - fit.RootDistance()
-		if cpus.Size() >= req.cpus && (deeper > 0 || deeper == 0 && cpus.Size() < fitCPUs.Size()) {
+		if more > 0 || more == 0 && (deeper > 0 || deeper == 0 && cpus.Size() < fitCPUs.Size()) {
 			fit, fitCPUs = pool, cpus
 		}
 		return false
@@ -1534,8 +1592,16 @@ func (p *policy) pickCPUs(req draRequest, taken cpuset.CPUSet) (cpuset.CPUSet, e
 	}
 
 	// A memoryless NUMA node has no pool, so its CPUs are in no child. If the
-	// pool spans several nodes, the node of the device with the fewest free
-	// CPUs which are enough gets the request, also if it is outside the pool.
+	// pool spans several nodes, the policy looks for one node of the device
+	// with enough free CPUs, also outside the pool. Of these nodes, those with
+	// the most CPUs of the request's priority win, and of them the one with
+	// the fewest free CPUs. The policy takes the CPUs from that node, unless
+	// the pool has more CPUs of the priority. Then the request gets CPUs from
+	// several nodes, because CPUs of the priority matter more than CPUs of one
+	// node. For example, a request asks for 2 low priority CPUs. The pool has
+	// 4 free normal CPUs in node 0 and 1 free low priority CPU in node 1. Node
+	// 1 has too few free CPUs, and node 0 has no low priority CPU. So the
+	// request gets the low priority CPU of node 1 and a normal CPU of node 0.
 	fitDeviceCPUs := grantableCPUs(fit.GetSupply()).Intersection(req.deviceCPUs)
 	if !slices.ContainsFunc(p.sys.NodeIDs(), func(id idset.ID) bool {
 		return fitDeviceCPUs.IsSubsetOf(p.sys.Node(id).CPUSet())
@@ -1546,20 +1612,24 @@ func (p *policy) pickCPUs(req draRequest, taken cpuset.CPUSet) (cpuset.CPUSet, e
 			if nodeCPUs.IsEmpty() {
 				continue
 			}
-			cpus, err := p.claimableCPUs(p.poolForCPUs(nodeCPUs), nodeCPUs, taken)
+			cpus, err := p.claimableCPUs(p.poolForCPUs(nodeCPUs), nodeCPUs, taken, prio)
 			if err != nil {
 				return cpuset.New(), fmt.Errorf("device %s: %w", req.device, err)
 			}
-			if cpus.Size() >= req.cpus && (nodeFit.IsEmpty() || cpus.Size() < nodeFit.Size()) {
+			if cpus.Size() < req.cpus {
+				continue
+			}
+			more := prioFit(cpus) - prioFit(nodeFit)
+			if nodeFit.IsEmpty() || more > 0 || more == 0 && cpus.Size() < nodeFit.Size() {
 				nodeFit = cpus
 			}
 		}
-		if !nodeFit.IsEmpty() {
+		if !nodeFit.IsEmpty() && prioFit(nodeFit) >= prioFit(fitCPUs) {
 			fitCPUs = nodeFit
 		}
 	}
 
-	cpus, err := p.cpuAllocator.AllocateCpus(&fitCPUs, req.cpus, defaultPrio.Option())
+	cpus, err := p.cpuAllocator.AllocateCpus(&fitCPUs, req.cpus, prio.Option())
 	if err != nil {
 		return cpuset.New(), fmt.Errorf("device %s: %w", req.device, err)
 	}
@@ -1569,13 +1639,14 @@ func (p *policy) pickCPUs(req draRequest, taken cpuset.CPUSet) (cpuset.CPUSet, e
 // claimableCPUs returns the CPUs among cpus which a claim can get now from
 // the pool, none of them in taken: the free isolated and sharable ones, minus
 // the reserved ones, minus the ones the shared containers of the pool and of
-// the pools above and below it need.
-func (p *policy) claimableCPUs(pool Node, cpus, taken cpuset.CPUSet) (cpuset.CPUSet, error) {
+// the pools above and below it need. Of the sharable CPUs, it prefers those of
+// priority prio.
+func (p *policy) claimableCPUs(pool Node, cpus, taken cpuset.CPUSet, prio cpuPrio) (cpuset.CPUSet, error) {
 	limit := math.MaxInt
 	for above := pool.Parent(); !above.IsNil(); above = above.Parent() {
 		limit = min(limit, spareSharedCPUs(above, taken))
 	}
-	sliceable, err := p.sliceableCPUs(pool, cpus, taken, limit)
+	sliceable, err := p.sliceableCPUs(pool, cpus, taken, limit, prio)
 	if err != nil {
 		return cpuset.New(), err
 	}
@@ -1593,8 +1664,9 @@ func spareSharedCPUs(pool Node, taken cpuset.CPUSet) int {
 
 // sliceableCPUs returns at most limit sharable CPUs among cpus which a claim
 // can take from the pool, none of them reserved or in taken, leaving the pool
-// and each pool below it the CPUs its shared containers need.
-func (p *policy) sliceableCPUs(pool Node, cpus, taken cpuset.CPUSet, limit int) (cpuset.CPUSet, error) {
+// and each pool below it the CPUs its shared containers need. It prefers CPUs
+// of priority prio.
+func (p *policy) sliceableCPUs(pool Node, cpus, taken cpuset.CPUSet, limit int, prio cpuPrio) (cpuset.CPUSet, error) {
 	free := pool.FreeSupply()
 	n := min(limit, spareSharedCPUs(pool, taken))
 	// The CPUs in no child are all CPUs of a leaf pool, or those of a
@@ -1606,7 +1678,7 @@ func (p *policy) sliceableCPUs(pool Node, cpus, taken cpuset.CPUSet, limit int) 
 	}
 	below := []cpuset.CPUSet{local}
 	for _, child := range pool.Children() {
-		group, err := p.sliceableCPUs(child, cpus, taken, n)
+		group, err := p.sliceableCPUs(child, cpus, taken, n, prio)
 		if err != nil {
 			return cpuset.New(), err
 		}
@@ -1614,22 +1686,30 @@ func (p *policy) sliceableCPUs(pool Node, cpus, taken cpuset.CPUSet, limit int) 
 	}
 
 	// The CPUs of the child pools leave their own shared containers enough,
-	// but maybe not those of this pool. The CPUs of whole child pools are
-	// kept first, the largest first, so that a claim can still fit in one.
+	// but maybe not those of this pool. The CPUs of priority prio are kept
+	// first, from all child pools. Then the CPUs of whole child pools are
+	// kept, the largest first, so that a claim can still fit in one.
 	slices.SortStableFunc(below, func(a, b cpuset.CPUSet) int { return b.Size() - a.Size() })
+	prioCPUs := p.cpuAllocator.GetCPUPriorities()[prio]
 	sliceable := cpuset.New()
-	for _, group := range below {
-		left := n - sliceable.Size()
-		if left <= 0 {
-			break
-		}
-		if group.Size() > left {
-			var err error
-			if group, err = p.cpuAllocator.AllocateCpus(&group, left, defaultPrio.Option()); err != nil {
-				return cpuset.New(), err
+	for _, onlyPrio := range []bool{true, false} {
+		for _, group := range below {
+			left := n - sliceable.Size()
+			if left <= 0 {
+				return sliceable, nil
 			}
+			group = group.Difference(sliceable)
+			if onlyPrio {
+				group = group.Intersection(prioCPUs)
+			}
+			if group.Size() > left {
+				var err error
+				if group, err = p.cpuAllocator.AllocateCpus(&group, left, prio.Option()); err != nil {
+					return cpuset.New(), err
+				}
+			}
+			sliceable = sliceable.Union(group)
 		}
-		sliceable = sliceable.Union(group)
 	}
 	return sliceable, nil
 }
@@ -1637,7 +1717,7 @@ func (p *policy) sliceableCPUs(pool Node, cpus, taken cpuset.CPUSet, limit int) 
 // availableCPUs returns the CPUs among cpus which a claim can get now, none of
 // them in taken, or none if it fails to find them.
 func (p *policy) availableCPUs(cpus, taken cpuset.CPUSet) cpuset.CPUSet {
-	free, err := p.claimableCPUs(p.poolForCPUs(cpus), cpus, taken)
+	free, err := p.claimableCPUs(p.poolForCPUs(cpus), cpus, taken, defaultPrio)
 	if err != nil {
 		log.Errorf("failed to find the free CPUs of %s: %v", cpus, err)
 	}

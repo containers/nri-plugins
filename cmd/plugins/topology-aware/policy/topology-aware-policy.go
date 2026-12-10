@@ -811,6 +811,7 @@ func (c *claim) clone(clones map[*claim]*claim) *claim {
 		memory:  slices.Clone(c.memory),
 		mpols:   slices.Clone(c.mpols),
 		classes: slices.Clone(c.classes),
+		prios:   slices.Clone(c.prios),
 	}
 	clones[c] = o
 	// A claim moved back may then move back the claims it moved.
