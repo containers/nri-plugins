@@ -50,6 +50,11 @@ package topologyaware
 // holding the claim, in a TopologyAwareClaimConfig. A config applies to the
 // results of the requests it names. A config naming no requests applies to
 // all results.
+//
+// A config may also set an IRQ affinity. It steers IRQs to or away from the
+// CPUs of a result, as the irq-affinity annotation does for the exclusive
+// CPUs of a container. It applies from the prepare to the release of the
+// claim.
 
 import (
 	"fmt"
@@ -68,6 +73,7 @@ import (
 	specs "tags.cncf.io/container-device-interface/specs-go"
 
 	cfgapi "github.com/containers/nri-plugins/pkg/apis/config/v1alpha1/resmgr/policy/topologyaware"
+	"github.com/containers/nri-plugins/pkg/irq"
 	"github.com/containers/nri-plugins/pkg/resmgr/cache"
 	"github.com/containers/nri-plugins/pkg/resmgr/dra"
 	libmem "github.com/containers/nri-plugins/pkg/resmgr/lib/memory"
@@ -122,11 +128,12 @@ var draDriverName = dra.DriverName(PolicyName)
 
 // claim is a DRA claim we allocated. It has a grant with all of its CPUs. For
 // each allocation result, in result order, it has the CPUs, the device, the
-// memory, the memory policy, the CPU class and the CPU priority. memory is nil
-// if no result is on a memory device. mpols is nil if no result has a memory
-// policy. classes is nil if no result has a CPU class. prios is nil if no
-// result has a CPU priority. moves are the claims allocating it moved to other
-// CPUs, by UID. They are not saved.
+// memory, the memory policy, the CPU class, the CPU priority and the IRQ
+// affinity. memory is nil if no result is on a memory device. mpols is nil if
+// no result has a memory policy. classes is nil if no result has a CPU class.
+// prios is nil if no result has a CPU priority. irqs is nil if no result has
+// an IRQ affinity. moves are the claims allocating it moved to other CPUs, by
+// UID. They are not saved.
 type claim struct {
 	Grant
 	results []cpuset.CPUSet
@@ -135,6 +142,7 @@ type claim struct {
 	mpols   []*cfgapi.MemoryPolicy
 	classes []string
 	prios   []string
+	irqs    []*IrqAffinity
 	moves   map[string]claimMove
 }
 
@@ -570,8 +578,12 @@ func (p *policy) AllocateClaim(
 	claim *resourceapi.ResourceClaim,
 	results []resourceapi.DeviceRequestAllocationResult,
 ) ([]specs.ContainerEdits, error) {
+	irq.BlockWrites()
+	defer irq.UnblockWrites()
+
 	uid := string(claim.UID)
 	defer p.commitCpuClasses("DRA claim " + uid)
+	defer p.applyIrqAffinity("DRA claim " + uid)
 
 	c, ok := p.allocations.claims[uid]
 	reqs, err := p.draRequests(results, c)
@@ -591,6 +603,10 @@ func (p *policy) AllocateClaim(
 	if err != nil {
 		return nil, fmt.Errorf("claim %s: %w", uid, err)
 	}
+	irqs, err := claimIrqAffinities(reqs, results, configs)
+	if err != nil {
+		return nil, fmt.Errorf("claim %s: %w", uid, err)
+	}
 
 	if !ok {
 		c, err = p.allocateClaim(reqs, true)
@@ -605,7 +621,11 @@ func (p *policy) AllocateClaim(
 		c.mpols = mpols
 		c.classes = classes
 		c.prios = prios
+		c.irqs = irqs
 		p.allocations.claims[uid] = c
+		if irqs != nil {
+			p.allocations.irqCnt++
+		}
 		p.useClaimClasses(uid, c)
 		p.repinHolders(slices.Sorted(maps.Keys(c.moves)))
 		p.saveAllocations()
@@ -625,6 +645,9 @@ func (p *policy) AllocateClaim(
 	}
 	if !slices.Equal(c.prios, prios) {
 		return nil, fmt.Errorf("claim %s holds CPU priorities %q, but its configs give %q", uid, c.prios, prios)
+	}
+	if !slices.EqualFunc(c.irqs, irqs, sameIrqAffinity) {
+		return nil, fmt.Errorf("claim %s holds another IRQ affinity than its configs give", uid)
 	}
 
 	// Containers find their CPUs in the resources we export to them.
@@ -662,7 +685,11 @@ func (p *policy) ReleaseClaim(uid types.UID, undo bool) error {
 	if !ok {
 		return nil
 	}
+	irq.BlockWrites()
+	defer irq.UnblockWrites()
+
 	defer p.commitCpuClasses("DRA claim " + string(uid))
+	defer p.applyIrqAffinity("DRA claim " + string(uid))
 
 	// The kubelet unprepares a claim only after all of its containers have
 	// stopped, and their grants went with them, so no grant holds the
@@ -671,6 +698,9 @@ func (p *policy) ReleaseClaim(uid types.UID, undo bool) error {
 	p.resetCpuClass("DRA claim "+string(uid), c.cpus())
 	p.releaseClaimMemory(string(uid), c)
 	delete(p.allocations.claims, string(uid))
+	if c.irqs != nil {
+		p.allocations.irqCnt++
+	}
 	if undo {
 		p.moveClaimsBack(c)
 	}
@@ -956,6 +986,52 @@ func draCPUPrio(name string) cpuPrio {
 	return defaultPrio
 }
 
+// claimIrqAffinities returns each claim result's IRQ affinity, or nil if no
+// result has one. A later config overrides an earlier one.
+func claimIrqAffinities(reqs []draRequest, results []resourceapi.DeviceRequestAllocationResult,
+	configs []resourceapi.DeviceAllocationConfiguration) ([]*IrqAffinity, error) {
+	var irqs []*IrqAffinity
+	for i, config := range configs {
+		cfg, err := decodeClaimConfig(config.Opaque.Parameters.Raw)
+		if err != nil {
+			return nil, fmt.Errorf("config %d: %w", i, err)
+		}
+		if cfg.IrqAffinity == nil {
+			continue
+		}
+		var applies []int
+		for j, r := range results {
+			if !configApplies(config.Requests, r.Request) {
+				continue
+			}
+			if reqs[j].memory != nil {
+				return nil, fmt.Errorf("config %d: IRQ affinity for result %d on memory device %s", i, j, r.Device)
+			}
+			applies = append(applies, j)
+		}
+		// A config may name a subrequest that the scheduler did not pick. We
+		// skip such a config because its IRQs may be denied on this node.
+		if len(applies) == 0 {
+			continue
+		}
+		affinity := &IrqAffinity{
+			Claim: cfg.IrqAffinity.Claim,
+			Mask:  cfg.IrqAffinity.Mask,
+			Mode:  IrqMode(cfg.IrqAffinity.Mode),
+		}
+		if err := affinity.validate(); err != nil {
+			return nil, fmt.Errorf("config %d: %w", i, err)
+		}
+		for _, j := range applies {
+			if irqs == nil {
+				irqs = make([]*IrqAffinity, len(results))
+			}
+			irqs[j] = affinity
+		}
+	}
+	return irqs, nil
+}
+
 // useClaimClasses sets each claim result's CPU class on the result's CPUs.
 // A result without a class gets the default class of claims.
 func (p *policy) useClaimClasses(uid string, c *claim) {
@@ -1223,7 +1299,7 @@ func (p *policy) moveClaimsOff(box, target cpuset.CPUSet, n int, taken cpuset.CP
 			c = p.allocations.claims[uid]
 			// The claim keeps its own moves, which a failed prepare still undoes.
 			next := &claim{results: slices.Clone(c.results), devices: c.devices, memory: c.memory, mpols: c.mpols,
-				classes: c.classes, prios: c.prios, moves: c.moves}
+				classes: c.classes, prios: c.prios, irqs: c.irqs, moves: c.moves}
 			next.results[i] = c.results[i].Difference(give).Union(replace)
 			if p.swapClaim(uid, c, next) {
 				if _, ok := moved[uid]; !ok {
@@ -1382,6 +1458,7 @@ func (p *policy) moveClaim(uid string, c *claim, why error) error {
 	moved.mpols = c.mpols
 	moved.classes = c.classes
 	moved.prios = c.prios
+	moved.irqs = c.irqs
 	p.allocations.claims[uid] = moved
 	p.useClaimClasses(uid, moved)
 	log.Warnf("%v, moved it from CPUs %s to %s", why, old, moved.ExclusiveCPUs())

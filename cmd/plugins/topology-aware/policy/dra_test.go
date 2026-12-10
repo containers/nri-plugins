@@ -30,6 +30,7 @@ import (
 
 	nri "github.com/containerd/nri/pkg/api"
 	cfgapi "github.com/containers/nri-plugins/pkg/apis/config/v1alpha1/resmgr/policy/topologyaware"
+	"github.com/containers/nri-plugins/pkg/irq"
 	logger "github.com/containers/nri-plugins/pkg/log"
 	"github.com/containers/nri-plugins/pkg/resmgr/cache"
 	"github.com/containers/nri-plugins/pkg/resmgr/cpuclass"
@@ -4173,7 +4174,7 @@ func TestClaimMemoryPolicies(t *testing.T) {
 			"options of another request",
 			[]resourceapi.DeviceAllocationConfiguration{
 				draTestClaimConfig(own, `{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig",`+
-					`"cpuPriority":"low"}`, "c"),
+					`"irqAffinity":{"claim":["*eth0*"]},"cpuPriority":"low"}`, "c"),
 			},
 			nil,
 		},
@@ -4200,16 +4201,21 @@ func TestClaimMemoryPolicies(t *testing.T) {
 	}
 }
 
-// Test that decodeClaimConfig reads the CPU class and the CPU priority.
+// Test that decodeClaimConfig reads the CPU class, the IRQ affinity and the
+// CPU priority.
 func TestDecodeClaimConfig(t *testing.T) {
 	cfg, err := decodeClaimConfig([]byte(
 		`{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig","cpuClass":"powersave",` +
-			`"cpuPriority":"low"}`))
+			`"irqAffinity":{"claim":["*eth0*"],"mask":["*"],"mode":"claim-first"},"cpuPriority":"low"}`))
 	if err != nil {
 		t.Fatalf("failed to decode claim config: %v", err)
 	}
 	if cfg.CPUClass != "powersave" {
 		t.Errorf("got CPU class %q, expected %q", cfg.CPUClass, "powersave")
+	}
+	irqs := &cfgapi.ClaimIrqAffinity{Claim: []string{"*eth0*"}, Mask: []string{"*"}, Mode: "claim-first"}
+	if !reflect.DeepEqual(cfg.IrqAffinity, irqs) {
+		t.Errorf("got IRQ affinity %+v, expected %+v", cfg.IrqAffinity, irqs)
 	}
 	if cfg.CPUPriority != "low" {
 		t.Errorf("got CPU priority %q, expected %q", cfg.CPUPriority, "low")
@@ -4245,8 +4251,14 @@ func TestClaimConfigRefused(t *testing.T) {
 		},
 		{
 			"unknown field",
-			draTestClaimConfig(own, `{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig","irqAffinity":"none"}`),
-			`unknown field "irqAffinity"`,
+			draTestClaimConfig(own, `{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig","isolated":true}`),
+			`unknown field "isolated"`,
+		},
+		{
+			"IRQ devices",
+			draTestClaimConfig(own, `{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig",`+
+				`"irqAffinity":{"devices":["*nvme*"]}}`),
+			`unknown field "devices"`,
 		},
 		{
 			"CPU class",
@@ -5505,5 +5517,305 @@ func TestClaimCPUPrioritySharedLoad(t *testing.T) {
 	a := allocateClaimWithPrio(t, p, "a", "low", draTestSocketResult(0, "3"))
 	if a.Size() != 3 || !cpuset.New(4, 5).IsSubsetOf(a) {
 		t.Errorf("claim a got CPUs %s, expected CPUs 4-5 and one CPU of node 0", a)
+	}
+}
+
+// draTestInterrupts is /proc/interrupts with two eth0 IRQs and an nvme IRQ.
+const draTestInterrupts = `           CPU0       CPU1
+ 24:          0          0  PCI-MSI 524288-edge      eth0-rx-0
+ 25:          0          0  PCI-MSI 524289-edge      eth0-tx-0
+ 30:          0          0  PCI-MSI 1048576-edge      nvme0q0
+`
+
+// draTestIrqPolicy returns a policy on the e2e VM that may control the IRQs
+// matching the controllable patterns, or all IRQs without patterns. The IRQs
+// are those of draTestIrqProc. CPU 15 is reserved. It also returns the root
+// directory of the procfs.
+func draTestIrqPolicy(t *testing.T, controllable ...string) (*policy, string) {
+	t.Helper()
+	root := draTestIrqProc(t)
+	cfg := draTestConfig("", "cpuset:15")
+	cfg.ControllableInterrupts = controllable
+	p, _ := draTestPolicy(t, harness.NewMachine(t, draTestN4c16, harness.Host{}), cfg)
+	return p, root
+}
+
+// draTestIrqProc sets up a procfs of its own with the IRQs of
+// draTestInterrupts. It returns the root directory of the procfs.
+func draTestIrqProc(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "proc"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "proc", "interrupts"), []byte(draTestInterrupts), 0644); err != nil {
+		t.Fatal(err)
+	}
+	draTestResetIrqs(t, root)
+	irq.SetProcRoot(root)
+	t.Cleanup(func() { irq.SetProcRoot("") })
+	return root
+}
+
+// draTestResetIrqs gives each IRQ of draTestInterrupts the affinity 0-15. It
+// drops the affinities cached by the irq package.
+func draTestResetIrqs(t *testing.T, root string) {
+	t.Helper()
+	for _, num := range []int{24, 25, 30} {
+		dir := filepath.Join(root, "proc", "irq", strconv.Itoa(num))
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "smp_affinity_list"), []byte("0-15\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	irq.DropCache()
+}
+
+// draTestIrqAffinity is a claim config with the given IRQ affinity, as JSON.
+func draTestIrqAffinity(affinity string, requests ...string) resourceapi.DeviceAllocationConfiguration {
+	return draTestClaimConfig(resourceapi.AllocationConfigSourceClaim,
+		`{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig","irqAffinity":`+affinity+`}`, requests...)
+}
+
+// allocateClaimWithIrqs allocates a claim with the given IRQ affinity. It
+// returns the claim's CPUs.
+func allocateClaimWithIrqs(t *testing.T, p *policy, uid, affinity string, result resourceapi.DeviceRequestAllocationResult) cpuset.CPUSet {
+	t.Helper()
+	claim := draTestClaimWithConfigs(uid, draTestIrqAffinity(affinity))
+	if _, err := p.AllocateClaim(claim, []resourceapi.DeviceRequestAllocationResult{result}); err != nil {
+		t.Fatalf("failed to allocate claim %s: %v", uid, err)
+	}
+	return p.allocations.claims[uid].ExclusiveCPUs()
+}
+
+// draTestIrqCpus returns the CPUs that pre-mask, claim and mask the IRQ.
+func draTestIrqCpus(t *testing.T, p *policy, num int) (cpuset.CPUSet, cpuset.CPUSet, cpuset.CPUSet) {
+	t.Helper()
+	hwIrq, err := irq.Interrupt(num)
+	if err != nil {
+		t.Fatalf("failed to get IRQ %d: %v", num, err)
+	}
+	return p.irqCpus(hwIrq)
+}
+
+// draTestIrqAffinityOf returns the affinity written for the IRQ.
+func draTestIrqAffinityOf(t *testing.T, num int) string {
+	t.Helper()
+	hwIrq, err := irq.Interrupt(num)
+	if err != nil {
+		t.Fatalf("failed to get IRQ %d: %v", num, err)
+	}
+	cpus, err := hwIrq.AffinityCpus()
+	if err != nil {
+		t.Fatalf("failed to read the affinity of IRQ %d: %v", num, err)
+	}
+	return cpus.String()
+}
+
+// Test that the CPUs of a claim count for the IRQs it claims and masks, in
+// both modes, and for no other IRQ.
+func TestClaimIrqCpus(t *testing.T) {
+	none := cpuset.New()
+	for _, tc := range []struct {
+		name     string
+		affinity string
+		// The CPUs of IRQ 24 are the claim's CPUs, where true.
+		preMask, claim, mask bool
+	}{
+		{"claim", `{"claim":["*eth0*"]}`, false, true, false},
+		{"claim by number", `{"claim":["24"]}`, false, true, false},
+		{"mask", `{"mask":["*"]}`, false, false, true},
+		{"claim and mask", `{"claim":["*eth0*"],"mask":["*"]}`, false, true, true},
+		{"claim-first", `{"claim":["*eth0*"],"mask":["*"],"mode":"claim-first"}`, true, true, false},
+		{"another IRQ", `{"claim":["*nvme*"],"mask":["25"]}`, false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := draTestIrqPolicy(t)
+			cpus := allocateClaimWithIrqs(t, p, "a", tc.affinity, draTestResult(0, "2"))
+			expected := func(held bool) cpuset.CPUSet {
+				if held {
+					return cpus
+				}
+				return none
+			}
+			preMask, claim, mask := draTestIrqCpus(t, p, 24)
+			if !preMask.Equals(expected(tc.preMask)) || !claim.Equals(expected(tc.claim)) || !mask.Equals(expected(tc.mask)) {
+				t.Errorf("IRQ 24 has pre-mask %s, claim %s and mask %s CPUs, the claim holds %s",
+					preMask, claim, mask, cpus)
+			}
+		})
+	}
+}
+
+// Test that an IRQ gets the CPUs of a claim and of a container that both
+// claim it, and that only the results of the requests a config names count.
+func TestClaimIrqCpusShared(t *testing.T) {
+	p, _ := draTestIrqPolicy(t)
+	claim := draTestClaimWithConfigs("a", draTestIrqAffinity(`{"claim":["*eth0*"]}`, "b"))
+	if _, err := p.AllocateClaim(claim, []resourceapi.DeviceRequestAllocationResult{
+		draTestRequest("a", 0, "2"), draTestRequest("b", 1, "2"),
+	}); err != nil {
+		t.Fatalf("failed to allocate claim: %v", err)
+	}
+	claimed := p.allocations.claims["a"].results[1]
+
+	ctr := draTestContainer("ctr", v1.PodQOSGuaranteed, "1")
+	ctr.pod = &mockPod{
+		returnValueFotGetQOSClass: v1.PodQOSGuaranteed,
+		annotations:               map[string]string{keyIrqAffinity: `claim: ["*eth0*"]`},
+	}
+	if err := p.AllocateResources(ctr); err != nil {
+		t.Fatalf("failed to allocate container: %v", err)
+	}
+	grant, _ := p.allocations.getGrant("ctr")
+	if grant.ExclusiveCPUs().Size() != 1 {
+		t.Fatalf("container got exclusive CPUs %s, expected one", grant.ExclusiveCPUs())
+	}
+
+	expected := claimed.Union(grant.ExclusiveCPUs())
+	if _, claim, _ := draTestIrqCpus(t, p, 24); !claim.Equals(expected) {
+		t.Errorf("IRQ 24 is claimed by CPUs %s, expected %s", claim, expected)
+	}
+	if got := draTestIrqAffinityOf(t, 24); got != expected.String() {
+		t.Errorf("IRQ 24 has affinity %s, expected %s", got, expected)
+	}
+}
+
+// Test that the IRQ affinity is written when a claim is prepared, before any
+// container holds it, and again when the claim is released. An IRQ that
+// refuses the write does not fail the prepare.
+func TestClaimIrqAffinityWritten(t *testing.T) {
+	p, root := draTestIrqPolicy(t)
+	// The kernel refuses to write the affinity of a managed IRQ.
+	if err := os.Chmod(filepath.Join(root, "proc", "irq", "30", "smp_affinity_list"), 0444); err != nil {
+		t.Fatal(err)
+	}
+
+	a := allocateClaimWithIrqs(t, p, "a", `{"claim":["*eth0*","*nvme*"]}`, draTestResult(0, "2"))
+	b := allocateClaimWithIrqs(t, p, "b", `{"mask":["*"]}`, draTestResult(1, "2"))
+	for _, num := range []int{24, 25} {
+		if got := draTestIrqAffinityOf(t, num); got != a.String() {
+			t.Errorf("IRQ %d has affinity %s, expected %s", num, got, a)
+		}
+	}
+
+	if err := p.ReleaseClaim("a", false); err != nil {
+		t.Fatalf("failed to release claim a: %v", err)
+	}
+	expected := p.allowed.Difference(b).String()
+	for _, num := range []int{24, 25} {
+		if got := draTestIrqAffinityOf(t, num); got != expected {
+			t.Errorf("IRQ %d has affinity %s after the release of claim a, expected %s", num, got, expected)
+		}
+	}
+
+	if err := p.ReleaseClaim("b", false); err != nil {
+		t.Fatalf("failed to release claim b: %v", err)
+	}
+	if got := draTestIrqAffinityOf(t, 24); got != p.allowed.String() {
+		t.Errorf("IRQ 24 has affinity %s after the release of both claims, expected %s", got, p.allowed)
+	}
+}
+
+// Test that a claim with a bad IRQ affinity is refused.
+func TestClaimIrqAffinityRefused(t *testing.T) {
+	p, _ := draTestIrqPolicy(t, "*eth0*")
+	free := freeCPUs(p)
+	cpus := []resourceapi.DeviceRequestAllocationResult{draTestResult(1, "2")}
+
+	for _, tc := range []struct {
+		name    string
+		config  resourceapi.DeviceAllocationConfiguration
+		results []resourceapi.DeviceRequestAllocationResult
+		errMsg  string
+	}{
+		{"unknown mode", draTestIrqAffinity(`{"claim":["*eth0*"],"mode":"both"}`), cpus, `invalid IRQ affinity mode "both"`},
+		{"denied claim", draTestIrqAffinity(`{"claim":["*nvme*"]}`), cpus, "denied interrupt"},
+		{"denied mask", draTestIrqAffinity(`{"mask":["*"]}`), cpus, "denied interrupt"},
+		{
+			"memory result",
+			draTestIrqAffinity(`{"claim":["*eth0*"]}`),
+			[]resourceapi.DeviceRequestAllocationResult{draTestResult(1, "1"), draTestMemResult("memdevnuma000", "1Gi")},
+			"IRQ affinity for result 1 on memory device memdevnuma000",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := p.AllocateClaim(draTestClaimWithConfigs("a", tc.config), tc.results)
+			if err == nil || !strings.Contains(err.Error(), tc.errMsg) {
+				t.Fatalf("got error %v, expected one with %q", err, tc.errMsg)
+			}
+			if _, ok := p.allocations.claims["a"]; ok {
+				t.Errorf("refused claim was allocated")
+			}
+			if got := freeCPUs(p); !got.Equals(free) {
+				t.Errorf("free CPUs are %s after a refused claim, expected %s", got, free)
+			}
+		})
+	}
+}
+
+// Test that the policy skips the IRQ affinity for a subrequest that the
+// scheduler did not pick, even if the affinity names a denied IRQ.
+func TestClaimIrqAffinityUnselected(t *testing.T) {
+	p, _ := draTestIrqPolicy(t, "*eth0*")
+	claim := draTestClaimWithConfigs("a",
+		draTestIrqAffinity(`{"claim":["*nvme*"]}`, "cpus/large"),
+		draTestIrqAffinity(`{"claim":["*eth0*"]}`, "cpus/small"))
+	results := []resourceapi.DeviceRequestAllocationResult{draTestRequest("cpus/small", 1, "2")}
+
+	if _, err := p.AllocateClaim(claim, results); err != nil {
+		t.Fatalf("failed to allocate claim: %v", err)
+	}
+	expected := []*IrqAffinity{{Claim: []string{"*eth0*"}, Mode: IrqModeDefault}}
+	if got := p.allocations.claims["a"].irqs; !slices.EqualFunc(got, expected, sameIrqAffinity) {
+		t.Errorf("claim a has IRQ affinities %v, expected %v", got, expected)
+	}
+}
+
+// Test that a claim prepared again keeps its IRQ affinity, and that a claim
+// prepared again with another IRQ affinity is refused.
+func TestClaimIrqAffinityAgain(t *testing.T) {
+	p, _ := draTestIrqPolicy(t)
+	results := []resourceapi.DeviceRequestAllocationResult{draTestResult(1, "2")}
+
+	for _, affinity := range []string{`{"claim":["*eth0*"]}`, `{"claim":["*eth0*"],"mask":[],"mode":"mask-first"}`} {
+		if _, err := p.AllocateClaim(draTestClaimWithConfigs("a", draTestIrqAffinity(affinity)), results); err != nil {
+			t.Fatalf("failed to allocate claim with IRQ affinity %s: %v", affinity, err)
+		}
+	}
+
+	for _, changed := range []*resourceapi.ResourceClaim{
+		draTestClaimWithConfigs("a", draTestIrqAffinity(`{"claim":["*eth0*"],"mode":"claim-first"}`)),
+		draTestClaimWithConfigs("a", draTestIrqAffinity(`{"mask":["*eth0*"]}`)),
+		draTestClaim("a"),
+	} {
+		_, err := p.AllocateClaim(changed, results)
+		if err == nil || !strings.Contains(err.Error(), "holds another IRQ affinity") {
+			t.Errorf("got error %v for a changed IRQ affinity, expected a refusal", err)
+		}
+	}
+}
+
+// Test that the policy saves a claim's IRQ affinity and restores it.
+func TestRestoreClaimIrqAffinity(t *testing.T) {
+	draTestIrqProc(t)
+	sys := harness.NewMachine(t, draTestN4c16, harness.Host{})
+	dir := t.TempDir()
+	cfg := draTestConfig("", "cpuset:15")
+	p, err := draRestart(t, dir, sys, cfg)
+	if err != nil {
+		t.Fatalf("failed to set up policy: %v", err)
+	}
+	allocateClaimWithIrqs(t, p, "a", `{"claim":["24"],"mask":["25"],"mode":"claim-first"}`, draTestResult(1, "2"))
+
+	p, err = draRestart(t, dir, sys, cfg)
+	if err != nil {
+		t.Fatalf("failed to restart policy: %v", err)
+	}
+	expected := []*IrqAffinity{{Claim: []string{"24"}, Mask: []string{"25"}, Mode: IrqClaimFirst}}
+	if got := p.allocations.claims["a"].irqs; !slices.EqualFunc(got, expected, sameIrqAffinity) {
+		t.Errorf("claim a has IRQ affinities %v after a restart, expected %v", got, expected)
 	}
 }

@@ -49,7 +49,7 @@ type allocations struct {
 	policy *policy           // policy back pointer
 	grants map[string]Grant  // container grants by container ID
 	claims map[string]*claim // DRA claims by claim UID
-	irqCnt int               // number of grant additions/deletions with IRQ affinity
+	irqCnt int               // number of grant and claim additions/deletions with IRQ affinity
 	lost   map[string]error  // DRA claims whose pool is gone, by claim UID
 }
 
@@ -807,6 +807,7 @@ func (c *claim) clone(clones map[*claim]*claim) *claim {
 		mpols:   slices.Clone(c.mpols),
 		classes: slices.Clone(c.classes),
 		prios:   slices.Clone(c.prios),
+		irqs:    slices.Clone(c.irqs),
 	}
 	clones[c] = o
 	// A claim moved back may then move back the claims it moved.
