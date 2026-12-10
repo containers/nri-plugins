@@ -35,6 +35,24 @@ type TopologyAwareClaimConfig struct {
 	// the policy's cpuClasses.
 	// +optional
 	CPUClass string `json:"cpuClass,omitempty"`
+	// IrqAffinity steers IRQs to or away from the claim's CPUs.
+	// +optional
+	IrqAffinity *ClaimIrqAffinity `json:"irqAffinity,omitempty"`
+}
+
+// ClaimIrqAffinity is a claim's IRQ affinity. It has the irq-affinity
+// annotation fields, except devices.
+type ClaimIrqAffinity struct {
+	// Claim lists the IRQs to run on the claim's CPUs, by number or by a
+	// pattern on /proc/interrupts.
+	// +optional
+	Claim []string `json:"claim,omitempty"`
+	// Mask lists the IRQs to keep off the claim's CPUs, as in Claim.
+	// +optional
+	Mask []string `json:"mask,omitempty"`
+	// Mode is mask-first, the default, or claim-first.
+	// +optional
+	Mode string `json:"mode,omitempty"`
 }
 
 // ClaimMemoryPolicy is the memory policy of a claim. It is the same as
