@@ -12,6 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Package udev reads kernel uevents from the uevent netlink socket.
+//
+// When the kernel creates a network device, it can send several uevents
+// per CPU at once. The readers of this package handle such floods as
+// follows:
+//   - A Reader requests a large socket receive buffer, where the kernel
+//     queues the events until they are read. It reads one event at a time,
+//     and ignores the messages that other processes sent.
+//   - An EventReader parses each event separately, so it only skips a
+//     malformed event.
+//   - A Monitor filters the events in its reading goroutine, so it drops
+//     unwanted events as soon as it reads them. It never drops a wanted
+//     event itself. While the receiver is slow, the events wait in the
+//     kernel queue.
+//   - After a loss, the EventReader returns a loss event (Event.Lost) when
+//     the kernel queue is empty again. The receiver should then re-read
+//     the state that it follows.
 package udev
 
 // Notes:
@@ -100,6 +117,10 @@ package udev
 //    	m.Start(events)
 //
 //    	for evt := range events {
+//    		if evt.Lost {
+//    			log.Warnf("lost events")
+//    			continue
+//    		}
 //    		dump(evt)
 //    	}
 //    }

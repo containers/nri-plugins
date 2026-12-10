@@ -16,8 +16,14 @@ package udev
 
 import (
 	"fmt"
+	"io"
 	"path"
+	"sync"
+	"time"
 )
+
+// retryDelay is the delay before a Monitor reads again after a read error.
+const retryDelay = time.Second
 
 // MonitorOption is an opaque option which can be applied to a Monitor.
 type MonitorOption func(*Monitor)
@@ -42,11 +48,19 @@ func WithGlobFilters(globbers ...map[string]string) MonitorOption {
 	}
 }
 
-// Monitor monitors udev events.
+// Monitor monitors udev events. It reads and filters the events in one
+// goroutine, and sends them to the channel that Start gets. While the
+// receiver is slow, the kernel queues the events. If the queue overflows,
+// the kernel drops events, and the Monitor sends a loss event (see
+// Event.Lost) after it has read the queued events. A loss event passes
+// every filter. After a read error, the Monitor waits and reads again
+// until Stop.
 type Monitor struct {
 	r        *EventReader
 	filters  []map[string]string
 	globbers []map[string]string
+	stop     chan struct{}
+	stopOnce sync.Once
 }
 
 // NewMonitor creates an udev monitor with the given options.
@@ -57,7 +71,8 @@ func NewMonitor(options ...MonitorOption) (*Monitor, error) {
 	}
 
 	m := &Monitor{
-		r: r,
+		r:    r,
+		stop: make(chan struct{}),
 	}
 
 	for _, o := range options {
@@ -67,57 +82,46 @@ func NewMonitor(options ...MonitorOption) (*Monitor, error) {
 	return m, nil
 }
 
-// Start starts event monitoring and delivery.
+// Start starts event monitoring and delivery. When the Monitor stops, it
+// closes events.
 func (m *Monitor) Start(events chan *Event) {
-	if len(m.filters) == 0 && len(m.globbers) == 0 {
-		go m.reader(events)
-	} else {
-		unfiltered := make(chan *Event, 64)
-		go m.filterer(unfiltered, events)
-		go m.reader(unfiltered)
-	}
+	go m.run(events)
 }
 
 // Stop stops event monitoring.
 func (m *Monitor) Stop() error {
+	m.stopOnce.Do(func() { close(m.stop) })
 	return m.r.Close()
 }
 
-func (m *Monitor) reader(events chan<- *Event) {
+// run reads, filters and sends events until Stop or io.EOF, and then closes
+// events.
+func (m *Monitor) run(events chan<- *Event) {
+	defer close(events)
+
 	for {
 		evt, err := m.r.Read()
-		if err != nil {
-			log.Errorf("failed to read udev event: %v", err)
-			m.r.Close() // nolint:errcheck
-			close(events)
+		if err == io.EOF {
 			return
 		}
+		if err != nil {
+			log.Errorf("failed to read udev event, retrying: %v", err)
+			select {
+			case <-m.stop:
+				return
+			case <-time.After(retryDelay):
+			}
+			continue
+		}
 
-		events <- evt
-	}
-}
-
-func (m *Monitor) filterer(unfiltered <-chan *Event, filtered chan<- *Event) {
-	var stuck bool
-
-	for evt := range unfiltered {
-		if !m.filter(evt) {
+		if !evt.Lost && !m.filter(evt) {
 			continue
 		}
 
 		select {
-		case filtered <- evt:
-			if stuck {
-				log.Warnf("receiver reading again, delivering udev events (%s %s)...",
-					evt.Subsystem, evt.Action)
-				stuck = false
-			}
-		default:
-			if !stuck {
-				log.Warnf("receiver stuck, dropping udev events (%s %s)...",
-					evt.Subsystem, evt.Action)
-				stuck = true
-			}
+		case events <- evt:
+		case <-m.stop:
+			return
 		}
 	}
 }
