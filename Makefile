@@ -105,7 +105,8 @@ PLUGINS ?= \
 	nri-memory-qos \
 	nri-memtierd \
         nri-sgx-epc \
-	nri-resctrl-mon
+	nri-resctrl-mon \
+	nri-dra-driver-cxl
 
 BINARIES ?= \
 	config-manager \
@@ -410,6 +411,14 @@ $(BIN_PATH)/nri-resource-policy-template: \
     $(shell for f in cmd/plugins/template/*.go; do echo $$f; done; \
                 for dir in $(shell $(GO_DEPS) ./cmd/plugins/template/... | \
                           grep -E '(/nri-plugins/)|(cmd/plugins/template/)' | \
+                          sed 's#github.com/containers/nri-plugins/##g'); do \
+                find $$dir -name \*.go; \
+            done | sort | uniq)
+
+$(BIN_PATH)/nri-dra-driver-cxl: \
+    $(shell for f in cmd/plugins/dra-driver-cxl/*.go; do echo $$f; done; \
+            for dir in $(shell $(GO_DEPS) ./cmd/plugins/dra-driver-cxl/... | \
+                          grep -E '(/nri-plugins/)|(cmd/plugins/dra-driver-cxl/)' | \
                           sed 's#github.com/containers/nri-plugins/##g'); do \
                 find $$dir -name \*.go; \
             done | sort | uniq)
