@@ -1,0 +1,77 @@
+// Copyright The NRI Plugins Authors. All Rights Reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package leases
+
+import (
+	"fmt"
+	"os"
+	"testing"
+
+	"github.com/containers/nri-plugins/cmd/plugins/dra-driver-cxl/internal/state"
+	"github.com/containers/nri-plugins/pkg/cxl/fsm"
+)
+
+// notDriven maps the rows of the lease and lease claim tables that the
+// broker does not apply, by fsm.TableText.RowName, to the reason.
+var notDriven = map[string]string{
+	"Lease.State CREATING,PENDING,LENDING,READY,RELEASING,RELEASING_BUSY,FAILED -> NONE on load": "the store's " +
+		"load of a document of another boot drops the leases",
+}
+
+// TestMain counts the rows of the lease and lease claim tables that the
+// tests apply. When every test ran, it fails if no test applied a row that
+// the broker drives.
+func TestMain(m *testing.M) {
+	rows := fsm.CountRows()
+	code := m.Run()
+	if code == 0 && fsm.WholeTestRun() {
+		code = reportRows(rows)
+	}
+	os.Exit(code)
+}
+
+// reportRows prints the rows of the lease tables that the broker drives and
+// no test applied. It returns 1 if there is such a row, or if notDriven
+// names a row that is not in the tables, and otherwise 0.
+func reportRows(rows *fsm.Rows) int {
+	code := 0
+	names := map[string]bool{}
+	for _, t := range []fsm.TableText{state.LeaseTable.Text(), state.LeaseClaimTable.Text()} {
+		unapplied := map[int]bool{}
+		for _, i := range rows.Unapplied(t) {
+			unapplied[i] = true
+		}
+		for i := range t.Rows {
+			name := t.RowName(i)
+			names[name] = true
+			switch {
+			case notDriven[name] != "":
+				if testing.Verbose() {
+					fmt.Printf("rows: %s: not driven by the broker: %s\n", name, notDriven[name])
+				}
+			case unapplied[i]:
+				fmt.Printf("FAIL: %s is applied by no test\n", name)
+				code = 1
+			}
+		}
+	}
+	for name := range notDriven {
+		if !names[name] {
+			fmt.Printf("FAIL: notDriven names %q, which is no row\n", name)
+			code = 1
+		}
+	}
+	return code
+}
