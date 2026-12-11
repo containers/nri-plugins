@@ -66,6 +66,10 @@ type AllocationHints = types.AllocationHints
 // preference (prefer or avoid).
 type CpuPreference = types.CpuPreference
 
+// HpRoom is the PCT high priority room left in one punit, as
+// Handler.PctHpRoom returns it.
+type HpRoom = types.HpRoom
+
 // ConfigSpec carries cpuclass configuration applied via
 // Handler.Configure. Idleness is intentionally absent: the caller
 // decides which class name (if any) means "idle" and applies it via
@@ -179,7 +183,7 @@ func (h *Handler) PctActive() bool {
 // PctHpRoom returns the HP room left in each punit. It returns nil
 // when PCT does not run in managed mode with a class with pctPriority
 // low.
-func (h *Handler) PctHpRoom() []types.HpRoom {
+func (h *Handler) PctHpRoom() []HpRoom {
 	if h == nil || h.pct == nil {
 		return nil
 	}

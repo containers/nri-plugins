@@ -32,14 +32,44 @@ func (p *policy) validateCpuClasses() error {
 }
 
 // claimMayUseClass tells whether a DRA claim may use the CPU class. A claim
-// may not use HP cores, because the policy does not count the HP cores that
-// claims take. It may not use settings that act on a whole package or die.
-// The API server refuses a cpuClasses value longer than 64 bytes. The Helm
-// chart's deviceclass.yaml has the same test. Change both together.
+// on a CPU device may not use HP cores, because the policy does not count
+// the HP cores that these claims take. The Helm chart's deviceclass.yaml has
+// the same test. Change both together.
 func claimMayUseClass(cc *cfgapi.CPUClass) bool {
-	return cc.PctPriority != "high" && cc.SstClosID == nil &&
-		cc.UncoreMinFreq == 0 && cc.UncoreMaxFreq == 0 && cc.TurboPriority == 0 &&
+	return cc.PctPriority != "high" && cc.SstClosID == nil && claimMayUseSettings(cc)
+}
+
+// claimMayUseSettings tells whether a DRA claim may use the settings of the
+// CPU class. Uncore frequencies and turbo priority act on a whole package or
+// die. A claim with them would change the CPUs of other workloads. The API
+// server refuses a name longer than 64 bytes in the cpuClasses attribute.
+func claimMayUseSettings(cc *cfgapi.CPUClass) bool {
+	return cc.UncoreMinFreq == 0 && cc.UncoreMaxFreq == 0 && cc.TurboPriority == 0 &&
 		len(cc.Name) <= resourceapi.DeviceAttributeMaxValueLength
+}
+
+// isHPClass tells whether the CPU class is the HP class of HP DRA devices.
+// It has pctPriority high. A claim must be able to use its settings.
+func isHPClass(cc *cfgapi.CPUClass) bool {
+	return cc.PctPriority == "high" && claimMayUseSettings(cc)
+}
+
+// draHPClass returns the class with pctPriority high, or "" if PCT does not
+// run in managed mode or a claim may not use the settings of the class. It
+// also returns "" if the class is sharedPoolCPUClass. Freed CPUs would then
+// get the HP class and take the HP room of claims. We publish HP DRA devices
+// only with this class. The configuration has at most one class with
+// pctPriority high.
+func (p *policy) draHPClass() string {
+	if len(p.cpuClasses.PctHpRoom()) == 0 {
+		return ""
+	}
+	for _, cc := range opt.CPUClasses {
+		if isHPClass(cc) && cc.Name != opt.SharedPoolCpuClass {
+			return cc.Name
+		}
+	}
+	return ""
 }
 
 // checkClaimClass returns an error if classes has no class called name, or if
