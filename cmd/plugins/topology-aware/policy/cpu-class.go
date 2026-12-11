@@ -45,6 +45,21 @@ func claimMayUseClass(cc *cfgapi.CPUClass) bool {
 		len(cc.Name) <= resourceapi.DeviceAttributeMaxValueLength
 }
 
+// draHPClass returns the class with pctPriority high, or "" if PCT does not
+// run in managed mode. We publish HP DRA devices only with this class. The
+// configuration has at most one such class.
+func (p *policy) draHPClass() string {
+	if len(p.cpuClasses.PctHpRoom()) == 0 {
+		return ""
+	}
+	for _, cc := range opt.CPUClasses {
+		if cc.PctPriority == "high" {
+			return cc.Name
+		}
+	}
+	return ""
+}
+
 // checkClaimClass returns an error if a DRA claim may not use the CPU class
 // in the configuration in opt.
 func (p *policy) checkClaimClass(name string) error {

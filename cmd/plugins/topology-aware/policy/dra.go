@@ -31,6 +31,12 @@ package topologyaware
 // if it has a CPU request. A container naming only some requests of a claim
 // runs on the CPUs of those requests.
 //
+// When PCT runs in managed mode with a class with pctPriority high, each CPU
+// device has an HP device next to it, with the same CPUs. PCT keeps the top
+// turbo frequency for a limited number of HP CPUs in each punit, a package or
+// a die. So the capacity of an HP device sums, over its punits, the smaller
+// of its free CPUs in the punit and the HP room left there.
+//
 // We also publish memory devices for each NUMA node with memory, each socket
 // and the machine. A memory device has one memory type only. A socket or the
 // machine with several memory types gets a device for each type. The
@@ -75,6 +81,7 @@ import (
 	cfgapi "github.com/containers/nri-plugins/pkg/apis/config/v1alpha1/resmgr/policy/topologyaware"
 	"github.com/containers/nri-plugins/pkg/irq"
 	"github.com/containers/nri-plugins/pkg/resmgr/cache"
+	"github.com/containers/nri-plugins/pkg/resmgr/cpuclass"
 	"github.com/containers/nri-plugins/pkg/resmgr/dra"
 	libmem "github.com/containers/nri-plugins/pkg/resmgr/lib/memory"
 	system "github.com/containers/nri-plugins/pkg/sysfs"
@@ -89,6 +96,8 @@ const (
 	draSocketDeviceFormat = "cpudevsocket%03d"
 	// draNUMADeviceFormat names a device after the NUMA node it publishes.
 	draNUMADeviceFormat = "cpudevnuma%03d"
+	// draHPSuffix names an HP device after its CPU device.
+	draHPSuffix = "hp"
 	// draMemMachineDevice names the device that publishes the machine DRAM.
 	// A device with another memory type adds the type to the name.
 	draMemMachineDevice = "memdevmachine"
@@ -114,6 +123,9 @@ const (
 	// draAttrCPUClasses lists the CPU classes a claim may use. The name has
 	// no domain. It is in the domain of our driver.
 	draAttrCPUClasses resourceapi.QualifiedName = "cpuClasses"
+	// draAttrPctPriority is "high" on HP devices. The name has no domain. It
+	// is in the domain of our driver.
+	draAttrPctPriority resourceapi.QualifiedName = "pctPriority"
 	// The levels of our devices.
 	draLevelMachine  = "machine"
 	draLevelSocket   = "socket"
@@ -355,12 +367,17 @@ func draNodeSocket(sys system.System, id idset.ID) (idset.ID, bool) {
 	return sockets.Members()[0], true
 }
 
-// draDevices returns a device for each CPU group with CPUs for claims. It
-// also returns a device for each memory group with memory for claims.
+// draDevices returns a device for each CPU group with CPUs for claims, and
+// an HP device for each CPU group with HP room for claims. It also returns a
+// device for each memory group with memory for claims.
 func (p *policy) draDevices() []resourceapi.Device {
 	var devices []resourceapi.Device
+	rooms := p.cpuClasses.PctHpRoom()
 	for _, group := range p.cpuGroups {
 		if d, ok := p.draCPUDevice(group); ok {
+			devices = append(devices, d)
+		}
+		if d, ok := p.draHPDevice(group, rooms); ok {
 			devices = append(devices, d)
 		}
 	}
@@ -408,13 +425,65 @@ func (p *policy) draCPUDevice(group draCPUGroup) (resourceapi.Device, bool) {
 	if capacity == 0 {
 		return resourceapi.Device{}, false
 	}
+	return p.newCPUDevice(group.draGroup, cpus, capacity, draCPUClasses()), true
+}
 
-	attrs := p.draAttributes(group.draGroup, func(pkg system.CPUPackage) bool {
+// draHPDevice returns the HP device of the CPU group, or false if we publish
+// no HP devices or it has no CPUs for claims. rooms is the HP room left in
+// each punit.
+func (p *policy) draHPDevice(group draCPUGroup, rooms []cpuclass.HpRoom) (resourceapi.Device, bool) {
+	if p.hpClass == "" {
+		return resourceapi.Device{}, false
+	}
+	cpus, _ := p.draDeviceCPUs(group.name)
+	if cpus.IsEmpty() {
+		return resourceapi.Device{}, false
+	}
+	hp := group.draGroup
+	hp.name += draHPSuffix
+	capacity := p.draHPCapacity(hp.name, cpus, rooms)
+	if capacity == 0 {
+		return resourceapi.Device{}, false
+	}
+	d := p.newCPUDevice(hp, cpus, capacity, []string{p.hpClass})
+	d.Attributes[draAttrPctPriority] = resourceapi.DeviceAttribute{StringValue: ptr.To("high")}
+	return d, true
+}
+
+// draHPCapacity returns the number of CPUs of an HP device which claims hold
+// or could get now. In each punit, it is the smaller of the free CPUs of the
+// device and the HP room left. The room counts the HP CPUs of the device's
+// own claims, as the free CPUs do. The sum over the punits is at most the
+// free CPUs of the whole device.
+func (p *policy) draHPCapacity(device string, cpus cpuset.CPUSet, rooms []cpuclass.HpRoom) int {
+	total := 0
+	for _, room := range rooms {
+		in := cpus.Intersection(room.CPUs)
+		if in.IsEmpty() {
+			continue
+		}
+		left := room.Left
+		for _, c := range p.allocations.claims {
+			for i, held := range c.results {
+				if i < len(c.devices) && c.devices[i] == device {
+					left += held.Intersection(room.CPUs).Size()
+				}
+			}
+		}
+		total += min(p.draCapacity(device, in), left)
+	}
+	return min(total, p.draCapacity(device, cpus))
+}
+
+// newCPUDevice returns a device with the CPUs and the capacity. It lists the
+// CPU classes if the API server accepts list attributes.
+func (p *policy) newCPUDevice(group draGroup, cpus cpuset.CPUSet, capacity int, classes []string) resourceapi.Device {
+	attrs := p.draAttributes(group, func(pkg system.CPUPackage) bool {
 		return !pkg.CPUSet().Intersection(cpus).IsEmpty()
 	})
 	attrs[draAttrSMTEnabled] = resourceapi.DeviceAttribute{BoolValue: ptr.To(p.sys.MaxThreadCount() > 1)}
 	attrs[draAttrNumCPUs] = resourceapi.DeviceAttribute{IntValue: ptr.To(int64(cpus.Size()))}
-	if classes := draCPUClasses(); len(classes) > 0 && p.options.Owner.DRAListAttributesSupported() {
+	if len(classes) > 0 && p.options.Owner.DRAListAttributesSupported() {
 		attrs[draAttrCPUClasses] = resourceapi.DeviceAttribute{StringValues: classes}
 	}
 
@@ -433,7 +502,7 @@ func (p *policy) draCPUDevice(group draCPUGroup) (resourceapi.Device, bool) {
 				},
 			},
 		},
-	}, true
+	}
 }
 
 // draCPUClasses returns the sorted names of the classes that a claim may use.
@@ -1140,6 +1209,9 @@ func (p *policy) draRequests(results []resourceapi.DeviceRequestAllocationResult
 		if !ok {
 			return nil, fmt.Errorf("result %d: unknown device %q", i, r.Device)
 		}
+		if strings.HasSuffix(r.Device, draHPSuffix) {
+			return nil, fmt.Errorf("result %d: claims on HP device %s are not implemented", i, r.Device)
+		}
 
 		q, ok := r.ConsumedCapacity[draCapacityCPU]
 		if !ok {
@@ -1161,8 +1233,11 @@ func (p *policy) draRequests(results []resourceapi.DeviceRequestAllocationResult
 }
 
 // draDeviceCPUs returns the grantable CPUs of the device, or false for an
-// unknown device.
+// unknown device. An HP device has the CPUs of its CPU device.
 func (p *policy) draDeviceCPUs(device string) (cpuset.CPUSet, bool) {
+	if name, ok := strings.CutSuffix(device, draHPSuffix); ok && p.hpClass != "" {
+		device = name
+	}
 	for _, group := range p.cpuGroups {
 		if group.name == device {
 			return group.cpus.Intersection(grantableCPUs(p.root.GetSupply())), true

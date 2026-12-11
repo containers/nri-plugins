@@ -5887,3 +5887,243 @@ func TestClaimIrqAffinityRewritten(t *testing.T) {
 		t.Errorf("IRQ 24 has affinity %s after a reconfiguration, expected %s", got, expected)
 	}
 }
+
+// draTestHPClass is the CPU class with pctPriority high in the HP device tests.
+const draTestHPClass = "hp-cls"
+
+// draTestPCT runs the OVERRIDE_SST mock until the test ends. Each socket of
+// sys is one punit. Socket i has hp[i] guaranteed HP CPUs.
+func draTestPCT(t *testing.T, sys system.System, hp ...int) {
+	t.Helper()
+	var pkgs []string
+	for i, id := range sys.PackageIDs() {
+		pkgs = append(pkgs, fmt.Sprintf(`{"id": %d, "cpus": %q, "max_hp_cpus": %d}`,
+			id, sys.Package(id).CPUSet().String(), hp[i]))
+	}
+	t.Setenv("OVERRIDE_SST", `{"supported": true, "packages": [`+strings.Join(pkgs, ", ")+`]}`)
+	t.Setenv("OVERRIDE_SST_STATE_DIR", t.TempDir())
+}
+
+// draTestHPConfig is a configuration with a shared class and the given
+// classes. CPU 15 is reserved.
+func draTestHPConfig(classes ...*cfgapi.CPUClass) *cfgapi.Config {
+	cfg := draTestConfig("", "cpuset:15")
+	cfg.CPUClasses = append([]*cfgapi.CPUClass{{Name: "shared"}}, classes...)
+	cfg.SharedPoolCpuClass = "shared"
+	return cfg
+}
+
+// draTestHPPolicy returns a policy on the n4c16 VM with PCT in managed mode
+// and the HP class. Socket i has hp[i] guaranteed HP CPUs. The class
+// handler runs dry.
+func draTestHPPolicy(t *testing.T, hp ...int) (*policy, *draTestOwner) {
+	t.Helper()
+	draTestClassLog(t)
+	sys := harness.NewMachine(t, draTestN4c16, harness.Host{})
+	draTestPCT(t, sys, hp...)
+	return draTestPolicy(t, sys, draTestHPConfig(&cfgapi.CPUClass{Name: draTestHPClass, PctPriority: "high"}))
+}
+
+// draTestHPCapacities returns the capacity of each published HP device.
+func draTestHPCapacities(devices []resourceapi.Device) map[string]int64 {
+	capacities := map[string]int64{}
+	for name, d := range draDeviceSummary(devices) {
+		if strings.HasSuffix(name, draHPSuffix) {
+			capacities[name] = d.cpus
+		}
+	}
+	return capacities
+}
+
+// Test that each CPU device has an HP device next to it, with the CPUs of
+// the CPU device, in managed mode with an HP class.
+func TestDRAHPDeviceSet(t *testing.T) {
+	_, owner := draTestHPPolicy(t, 3, 3)
+
+	var names []string
+	for _, d := range owner.devices {
+		names = append(names, d.Name)
+	}
+	cpuDevices := []string{"cpudevnuma000", "cpudevnuma001", "cpudevnuma002", "cpudevnuma003",
+		"cpudevsocket000", "cpudevsocket001", "cpudevmachine"}
+	var expected []string
+	for _, name := range cpuDevices {
+		expected = append(expected, name, name+"hp")
+	}
+	if got := names[:len(expected)]; !slices.Equal(got, expected) {
+		t.Errorf("published CPU devices %v, expected %v", got, expected)
+	}
+
+	summary := draDeviceSummary(owner.devices)
+	for _, d := range owner.devices {
+		hp, ok := strings.CutSuffix(d.Name, draHPSuffix)
+		if !ok {
+			continue
+		}
+		cpu := owner.devices[slices.IndexFunc(owner.devices, func(c resourceapi.Device) bool { return c.Name == hp })]
+		if got, expected := *d.Attributes[draAttrNumCPUs].IntValue, *cpu.Attributes[draAttrNumCPUs].IntValue; got != expected {
+			t.Errorf("%s has %d CPUs, expected the %d of %s", d.Name, got, expected, hp)
+		}
+		if got, expected := summary[d.Name].level, summary[hp].level; got != expected {
+			t.Errorf("%s has level %q, expected %q", d.Name, got, expected)
+		}
+	}
+}
+
+// Test the capacities of the HP devices.
+func TestDRAHPCapacity(t *testing.T) {
+	// Both sockets have 3 guaranteed HP CPUs.
+	full := map[string]int64{
+		"cpudevnuma000hp": 3, "cpudevnuma001hp": 3, "cpudevsocket000hp": 3,
+		"cpudevnuma002hp": 3, "cpudevnuma003hp": 3, "cpudevsocket001hp": 3,
+		"cpudevmachinehp": 6,
+	}
+	with := func(changes map[string]int64) map[string]int64 {
+		expected := maps.Clone(full)
+		maps.Copy(expected, changes)
+		return expected
+	}
+
+	t.Run("one punit per socket", func(t *testing.T) {
+		_, owner := draTestHPPolicy(t, 3, 3)
+		if got := draTestHPCapacities(owner.devices); !reflect.DeepEqual(got, full) {
+			t.Errorf("published HP capacities %v, expected %v", got, full)
+		}
+	})
+
+	t.Run("free CPUs cap the room", func(t *testing.T) {
+		p, owner := draTestHPPolicy(t, 3, 3)
+		if _, err := p.AllocateClaim(draTestClaim("a"), []resourceapi.DeviceRequestAllocationResult{
+			draTestResult(0, "3"),
+		}); err != nil {
+			t.Fatalf("failed to allocate claim: %v", err)
+		}
+		expected := with(map[string]int64{"cpudevnuma000hp": 1})
+		if got := draTestHPCapacities(owner.devices); !reflect.DeepEqual(got, expected) {
+			t.Errorf("published HP capacities %v, expected %v", got, expected)
+		}
+	})
+
+	t.Run("HP container lowers the room", func(t *testing.T) {
+		p, owner := draTestHPPolicy(t, 3, 3)
+		if err := p.cpuClasses.UseClass(draTestHPClass, cpuset.New(0, 1)); err != nil {
+			t.Fatalf("failed to set the HP class: %v", err)
+		}
+		p.publishDRADevices()
+		expected := with(map[string]int64{
+			"cpudevnuma000hp": 1, "cpudevnuma001hp": 1, "cpudevsocket000hp": 1, "cpudevmachinehp": 4,
+		})
+		if got := draTestHPCapacities(owner.devices); !reflect.DeepEqual(got, expected) {
+			t.Errorf("published HP capacities %v, expected %v", got, expected)
+		}
+	})
+
+	t.Run("punit without HP CPUs", func(t *testing.T) {
+		_, owner := draTestHPPolicy(t, 3, 0)
+		expected := map[string]int64{
+			"cpudevnuma000hp": 3, "cpudevnuma001hp": 3, "cpudevsocket000hp": 3, "cpudevmachinehp": 3,
+		}
+		if got := draTestHPCapacities(owner.devices); !reflect.DeepEqual(got, expected) {
+			t.Errorf("published HP capacities %v, expected %v", got, expected)
+		}
+	})
+}
+
+// Test that no HP device is published without PCT, without an HP class or
+// in assoc-only mode, and that a reconfiguration adding the HP class
+// publishes them.
+func TestDRANoHPDevices(t *testing.T) {
+	hp := &cfgapi.CPUClass{Name: draTestHPClass, PctPriority: "high"}
+	lp := &cfgapi.CPUClass{Name: "lp-cls", PctPriority: "low"}
+
+	for _, tc := range []struct {
+		name    string
+		pct     bool
+		classes []*cfgapi.CPUClass
+	}{
+		{"no PCT", false, []*cfgapi.CPUClass{hp}},
+		{"no HP class", true, []*cfgapi.CPUClass{lp}},
+		{"assoc-only mode", true, []*cfgapi.CPUClass{{Name: "clos1", SstClosID: ptr.To(1)}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			draTestClassLog(t)
+			sys := harness.NewMachine(t, draTestN4c16, harness.Host{})
+			if tc.pct {
+				draTestPCT(t, sys, 3, 3)
+			}
+			_, owner := draTestPolicy(t, sys, draTestHPConfig(tc.classes...))
+			if got := draTestHPCapacities(owner.devices); len(got) != 0 {
+				t.Errorf("published HP devices %v", got)
+			}
+			if got := len(draDeviceSummary(owner.devices)); got != 7 {
+				t.Errorf("published %d CPU devices, expected 7", got)
+			}
+		})
+	}
+
+	t.Run("reconfiguration adds the HP class", func(t *testing.T) {
+		draTestClassLog(t)
+		sys := harness.NewMachine(t, draTestN4c16, harness.Host{})
+		draTestPCT(t, sys, 3, 3)
+		p, owner := draTestPolicy(t, sys, draTestHPConfig(lp))
+		if err := p.Reconfigure(draTestHPConfig(lp, hp)); err != nil {
+			t.Fatalf("failed to reconfigure policy: %v", err)
+		}
+		if got := len(draTestHPCapacities(owner.devices)); got != 7 {
+			t.Errorf("published %d HP devices after adding the HP class, expected 7", got)
+		}
+	})
+}
+
+// Test the attributes of the HP devices, with and without list attributes.
+func TestDRAHPDeviceAttributes(t *testing.T) {
+	p, owner := draTestHPPolicy(t, 3, 3)
+	device := func(name string) resourceapi.Device {
+		t.Helper()
+		i := slices.IndexFunc(owner.devices, func(d resourceapi.Device) bool { return d.Name == name })
+		if i < 0 {
+			t.Fatalf("%s is not published", name)
+		}
+		return owner.devices[i]
+	}
+	check := func(classes []string) {
+		t.Helper()
+		expected := maps.Clone(device("cpudevnuma001").Attributes)
+		if _, ok := expected[draAttrPctPriority]; ok {
+			t.Errorf("cpudevnuma001 has %s", draAttrPctPriority)
+		}
+		expected[draAttrPctPriority] = resourceapi.DeviceAttribute{StringValue: ptr.To("high")}
+		delete(expected, draAttrCPUClasses)
+		if classes != nil {
+			expected[draAttrCPUClasses] = resourceapi.DeviceAttribute{StringValues: classes}
+		}
+		if got := device("cpudevnuma001hp").Attributes; !apiequality.Semantic.DeepEqual(got, expected) {
+			t.Errorf("cpudevnuma001hp has attributes %v, expected %v", got, expected)
+		}
+	}
+
+	check(nil)
+
+	owner.listAttributesSupported = true
+	if err := p.Reconfigure(draTestHPConfig(&cfgapi.CPUClass{Name: draTestHPClass, PctPriority: "high"})); err != nil {
+		t.Fatalf("failed to reconfigure policy: %v", err)
+	}
+	if got, expected := device("cpudevnuma001").Attributes[draAttrCPUClasses].StringValues, []string{"shared"}; !slices.Equal(got, expected) {
+		t.Errorf("cpudevnuma001 lists CPU classes %v, expected %v", got, expected)
+	}
+	check([]string{draTestHPClass})
+}
+
+// Test that a claim on an HP device is refused for now.
+func TestDRAHPClaimRefused(t *testing.T) {
+	p, _ := draTestHPPolicy(t, 3, 3)
+	_, err := p.AllocateClaim(draTestClaim("a"), []resourceapi.DeviceRequestAllocationResult{
+		draTestDeviceResult("cpudevnuma000hp", "2"),
+	})
+	if err == nil || !strings.Contains(err.Error(), "not implemented") {
+		t.Errorf("claim on an HP device: got error %v, expected a not implemented error", err)
+	}
+	if len(p.allocations.claims) != 0 {
+		t.Errorf("refused claim is allocated")
+	}
+}
