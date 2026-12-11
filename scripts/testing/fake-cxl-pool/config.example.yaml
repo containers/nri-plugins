@@ -1,0 +1,114 @@
+# fake-cxl-pool-server configuration example.
+# Run: bin/fake-cxl-pool-server -config config.example.yaml [-state FILE] [-v]
+# Every key is optional; without a config file the server uses the
+# defaults shown here.
+
+# Name of the server (the pool appliance). It is a DNS label: lower-case
+# letters, digits and '-'. fake-cxl-pool-controller publishes the devices
+# under this name as the DRA pool name (GET /status "name"). Several
+# servers on one host need distinct names: see "Several pool servers"
+# below.
+name: fake-cxl-pool
+
+# Listen address. VMs with slirp networking reach the host loopback at
+# 192.168.76.2, so clients in e2e VMs use http://192.168.76.2:9909.
+listen: 127.0.0.1:9909
+
+# A device created without a serial gets the next free serial above the
+# base for its kind (base+1, +2, ...). In the serials, 0xc1 = CXL, then
+# 0xae = shared and 0xee = unshared pool devices. The serials 0xc100....
+# belong to devices that exist at boot (the local devices of the e2e
+# topology are 0xc100e2e0+i).
+sharedSerialBase: 0xc1ae0000
+serialBase: 0xc1ee0000
+
+# The directory of the device backing files <dir>/<device>.raw. The server
+# creates it if it is missing. The server keeps its state (devices created
+# over the API, attachments, hotplug counters) in <dir>.state.json. The
+# -state option sets another file, and "-" disables persistence.
+dir: /tmp/fake-cxl-pool
+
+# Static inventory. At startup the server creates the devices and their
+# backing files if they are missing. A size must be a multiple of 256Mi
+# (the CXL capacity unit). The forms 256M and 268435456 work, too. Every
+# device has a serial.
+# persistent: true makes a persistent memory device (the default is
+# volatile). It has two files: the data file and a label storage area
+# (LSA) file of 256 KiB. The LSA file has the name of the data file with
+# the extension .lsa (llm0.raw -> llm0.lsa). The server creates and
+# removes both files together. Every qemu that attaches the device maps
+# the same two files, so all VMs share the namespace labels in the LSA.
+devices:
+  - name: shared0
+    size: 256Mi
+    shared: true                   # file: /tmp/fake-cxl-pool/shared0.raw
+    serial: 0xc1ae0001
+  - name: pooled0
+    size: 512Mi
+    serial: 0xc1ee0001
+  - name: llm0
+    size: 512Mi
+    shared: true
+    persistent: true               # files: llm0.raw (data) and llm0.lsa (labels)
+    serial: 0xc1ae0002
+
+discovery:
+  # The server scans /proc for qemu-system-* processes every interval. The
+  # VM name comes from .vagrant/machines/<name>/ in a -drive path. The
+  # sockets come from -qmp, -monitor and -chardev socket + -mon. Their
+  # paths are relative to the vagrant project dir, because qemu -daemonize
+  # changes its directory to /. The server never uses qmp-e2e.sock because
+  # the test framework's vm-qmp owns it.
+  interval: 10s
+  # The server uses only VMs whose name matches one of these patterns
+  # (default: all).
+  # names: ["n4-cxl-shared-*"]
+  # The beram_* backends that the qemu command lines pre-declare become
+  # devices of scope "local". They are the memdevs that exist at boot, and
+  # cxl.nri.io publishes them as source local.
+  localDevices: true
+  # Monitor protocol for every host (qmp|hmp). The default is qmp if the VM
+  # has a QMP socket, otherwise hmp.
+  # control: hmp
+  # The CXL slots (ports) that the server is cabled to, as path.Match
+  # patterns on the slot bus name, for example ["*hb1"] or
+  # ["cxlsw_ds[01]_usrp0hb0"] (default: every slot). The server knows and
+  # uses only the matching slots. It cannot attach a local device whose
+  # slot does not match, so set localDevices: false or include their
+  # slots.
+  # slots: ["*hb0"]
+
+# How long DELETE .../attachments/{host} waits until qemu has deleted the
+# device (the DEVICE_DELETED event). If the guest has released the device,
+# the event comes after the guest's own hot-unplug delay.
+detachTimeout: 15s
+
+# Several pool servers
+# --------------------
+# A pool appliance is one server process with its own config: a distinct
+# name (the DRA pool name), listen address and dir, and the VMs that it is
+# cabled to (discovery.names). A guest and the DRA drivers find a device
+# by its serial, so the devices of all servers in a cluster need
+# different serials. Give each server its own serial bases, 0xc1aeP000
+# and 0xc1eeP000 for pool index P. Device names must differ over the
+# servers cabled to one VM, because the qemu ids are fcp_<device>.hp<N>.
+# A QMP socket serves one client. A second server that is cabled to a VM
+# that another server holds over QMP uses HMP (discovery.control: hmp). It
+# opens a connection on monitor.sock for each command and polls for
+# device events. It also needs its own CXL ports (discovery.slots).
+# Example of a second server, cabled to the VMs whose names start with
+# vm0-:
+#
+#   name: pool-b
+#   listen: 127.0.0.1:9910
+#   sharedSerialBase: 0xc1ae1000
+#   serialBase: 0xc1ee1000
+#   dir: /tmp/fake-cxl-pool-b
+#   devices:
+#     - name: b-pooled0            # not a device name of another server
+#       size: 512Mi
+#       serial: 0xc1ee1001
+#   discovery:
+#     names: ["vm0-*"]
+#     # control: hmp            # if another server holds the VM over QMP
+#     # slots: ["*hb1"]         # the CXL ports this server is cabled to
