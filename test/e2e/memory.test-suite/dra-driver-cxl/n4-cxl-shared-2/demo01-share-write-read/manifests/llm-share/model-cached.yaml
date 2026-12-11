@@ -1,0 +1,31 @@
+# llm-share demo: the claim that each reader (readers.yaml) makes for the
+# model, with access cached. It asks for a share of llm0 (serial
+# 0xc1ae0001, persistent, shared), read-only, in mode fs. The node mounts
+# the erofs through a read-only loop device, so the VM reads the gguf into
+# its page cache once and llama-server maps that copy. model-direct.yaml is
+# the same with access direct.
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: llm-model
+  labels: {app: cxl-demo}
+spec:
+  spec:
+    devices:
+      requests:
+      - name: model
+        exactly:
+          deviceClassName: cxl-pool-persistent
+          selectors:
+          - cel:
+              expression: 'device.attributes["cxl-pool.nri.io"].serial == "0xc1ae0001"'
+          capacity:
+            requests:
+              shares: "1"
+      config:
+      - opaque:
+          driver: cxl-pool.nri.io
+          parameters:
+            apiVersion: cxl.nri.io/v1alpha1
+            kind: MemoryConfig
+            device: {mode: fs, readOnly: true, access: cached, path: /models}
