@@ -1496,6 +1496,7 @@ already allocated keep their CPUs. The devices have these attributes:
 | `numCPUs` | int | the number of CPUs of the device, without the reserved CPUs |
 | `resource.kubernetes.io/pcieRoot` | list of strings | the PCIe roots of the sockets of the CPUs, with `DRAListTypeAttributes` only |
 | `cpuClasses` | list of strings | the CPU classes a claim may use, with `DRAListTypeAttributes` only |
+| `pctPriority` | string | `high`, on [HP devices](#hp-devices) only |
 
 The `cpuClasses` attribute lists the sorted names of the
 [CPU classes](#cpu-class-definitions) a claim may use. A claim may not use a
@@ -1603,6 +1604,52 @@ moves to other CPUs of its device. If claims on larger devices hold these
 CPUs, they move out of its device first. The containers of a claim move with
 it, and find the new CPUs in the `CLAIMED_CPUS` variable described below.
 Their memory stays on the nodes it was on.
+
+### HP Devices
+
+When [PCT](#priority-core-turbo-pct) runs in managed mode and a CPU class has
+`pctPriority: high`, the policy publishes an HP device next to each CPU
+device. The name of an HP device is the name of its CPU device with `hp`
+added: `cpudevnuma000hp`, `cpudevsocket000hp`, `cpudevmachinehp` and so on.
+An HP device has the same CPUs as its CPU device. The policy publishes no HP
+devices in assoc-only mode, where the classes set `sstClosID`.
+
+The policy also publishes no HP devices in these cases:
+
+- No CPU class has `pctPriority: low`. The CPUs outside the PCT classes then
+  stay on the HP CLOS. So no HP room is left for claims.
+- The HP class sets `uncoreMinFreq`, `uncoreMaxFreq` or `turboPriority`.
+  These settings act on a whole package or die. A claim with them would
+  change the CPUs of other workloads.
+- The name of the HP class is longer than 64 bytes. The API server refuses
+  such a name in the `cpuClasses` attribute.
+- The HP class is `sharedPoolCPUClass`. Freed CPUs then go back to the HP
+  class. So they would take the HP room of claims.
+
+PCT keeps the top turbo frequency only for a limited number of HP CPUs in
+each punit. A punit is a package or a die. The HP room left in a punit is its
+guaranteed number of HP CPUs minus its CPUs in the HP class. So containers in
+the HP class lower the room. CPUs outside `availableResources` stay on the HP
+CLOS. So they lower the room too. The capacity `cpu` of an HP device adds
+up, over the punits it has CPUs in, the free CPUs of the device in the punit,
+but at most the room left there. The policy counts the free CPUs as for the
+CPU device. For instance, when a punit has two NUMA nodes, the HP devices of
+both nodes and the HP device of their socket each show the whole room of the
+punit. The policy leaves out an HP device with no capacity, for instance on a
+punit without HP CPUs. A CPU in no punit has no HP room. This happens when SST
+discovery skips a package.
+
+An HP device has the attributes of its CPU device. It also has the attribute
+`pctPriority` with the value `high`. The name has no domain, so the attribute
+is in the driver domain, `topology-aware.nri.io`. With
+`DRAListTypeAttributes`, the `cpuClasses` attribute of an HP device lists
+only the HP class. CPU devices have no `pctPriority`. The policy does not
+prepare claims on HP devices yet. It refuses them with an error.
+
+The limit of 48 attribute values that [Devices](#devices) describes holds for
+HP devices too. The policy counts the HP devices for every configuration with
+a class that has `pctPriority` `high`. It counts them even when PCT does not
+run in managed mode.
 
 ### Selecting Devices
 
