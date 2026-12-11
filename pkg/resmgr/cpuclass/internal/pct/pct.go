@@ -98,6 +98,10 @@ type Allocator struct {
 	// hpUsed[i] is the set of CPUs currently held by HP-class
 	// workloads on punits[i].
 	hpUsed map[int]cpuset.CPUSet
+	// unmanaged[i] is the count of CPUs of punits[i] outside
+	// allowed. The managed mode reset puts them on CLOS 0. The
+	// allocator never moves them. So they use HP room.
+	unmanaged map[int]int
 	// hpEligiblePunit[i] reports whether punits[i] can actually
 	// host HP-class CPUs at top turbo. Populated at Configure().
 	// In managed mode every punit becomes eligible (the plugin
@@ -297,6 +301,7 @@ func (a *Allocator) snapshotPunits() {
 	raw := a.sst.Punits()
 	a.punits = make([]pctPunit, 0, len(raw))
 	a.punitByCpu = map[int]int{}
+	a.unmanaged = map[int]int{}
 	for _, pu := range raw {
 		cpus := pu.CPUs
 		if a.allowed.Size() > 0 {
@@ -306,6 +311,7 @@ func (a *Allocator) snapshotPunits() {
 			continue
 		}
 		idx := len(a.punits)
+		a.unmanaged[idx] = pu.CPUs.Size() - cpus.Size()
 		a.punits = append(a.punits, pctPunit{
 			PkgID:            pu.PkgID,
 			PunitID:          pu.PunitID,
@@ -519,6 +525,27 @@ func (a *Allocator) FreeClassCapacity(className string, held cpuset.CPUSet) int 
 		total += room
 	}
 	return total
+}
+
+// HpRoom returns the HP room left in each punit, in punit order. The
+// room is the punit's guaranteed HP CPU count minus its CPUs in an HP
+// class. Its CPUs outside the allowed CPUs stay on the HP CLOS. So
+// they count as CPUs in an HP class. The room is at most the count of
+// allowed CPUs in the punit and at least 0.
+// HpRoom returns nil when PCT does not run in managed mode. It also
+// returns nil without a class with pctPriority low. The CPUs outside
+// the PCT classes then stay on the HP CLOS. So no room is left.
+func (a *Allocator) HpRoom() []types.HpRoom {
+	if a == nil || a.mode != pctModeManaged || a.fallbackClos == pctDefaultHpClos {
+		return nil
+	}
+	rooms := make([]types.HpRoom, 0, len(a.punits))
+	for idx, pu := range a.punits {
+		used := a.hpUsed[idx].Size() + a.unmanaged[idx]
+		left := min(pu.GuaranteedHpCpus-used, pu.CPUs.Size())
+		rooms = append(rooms, types.HpRoom{CPUs: pu.CPUs, Left: max(left, 0)})
+	}
+	return rooms
 }
 
 // useClass associates the given CPUs to the CLOS chosen for className.
