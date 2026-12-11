@@ -16,6 +16,7 @@ package pct
 
 import (
 	"errors"
+	"fmt"
 	"sort"
 	"testing"
 
@@ -1082,4 +1083,131 @@ func TestFreeClassCapacity_UnknownClassReturnsZero(t *testing.T) {
 	if got := a.FreeClassCapacity("nope", cpuset.New()); got != 0 {
 		t.Errorf("unknown class capacity = %d, want 0", got)
 	}
+}
+
+// checkHpRoom compares a.HpRoom() with want. The want string is the
+// result as fmt prints it, such as "[{0-3 3} {4-7 0}]".
+func checkHpRoom(t *testing.T, a *Allocator, want string) {
+	t.Helper()
+	if got := fmt.Sprint(a.HpRoom()); got != want {
+		t.Errorf("HpRoom() = %s, want %s", got, want)
+	}
+}
+
+// TestHpRoom runs HpRoom on fakeSst with two packages. Package 0 has 3
+// guaranteed HP CPUs. Package 1 has none. The test checks the room in
+// managed mode, with HP CPUs in use and with CPUs outside allowed. It
+// also checks that HpRoom returns nil in assoc-only mode, without an LP
+// class, without PCT and on a nil allocator.
+func TestHpRoom(t *testing.T) {
+	pctClasses := []*policyapi.CPUClass{
+		{Name: "hp", PctPriority: "high"},
+		{Name: "lp", PctPriority: "low"},
+	}
+	configure := func(t *testing.T, classes []*policyapi.CPUClass, allowed cpuset.CPUSet) *Allocator {
+		t.Helper()
+		a := &Allocator{
+			sys: newTwoPackageFakeSys(),
+			sst: &fakeSst{
+				supported: true,
+				// Package 1 has no HP CPUs.
+				punits: []pctPunit{
+					{PkgID: 0, CPUs: cpuset.MustParse("0-3"), MaxHpCpus: 4, GuaranteedHpCpus: 3},
+					{PkgID: 1, CPUs: cpuset.MustParse("4-7")},
+				},
+			},
+		}
+		if err := a.Configure(classes, allowed); err != nil {
+			t.Fatalf("Configure: %v", err)
+		}
+		return a
+	}
+
+	t.Run("managed mode", func(t *testing.T) {
+		a := configure(t, pctClasses, cpuset.MustParse("0-7"))
+		checkHpRoom(t, a, "[{0-3 3} {4-7 0}]")
+	})
+
+	t.Run("HP CPUs in use", func(t *testing.T) {
+		a := configure(t, pctClasses, cpuset.MustParse("0-7"))
+		if err := a.UseClass("hp", cpuset.MustParse("0-1")); err != nil {
+			t.Fatalf("UseClass: %v", err)
+		}
+		checkHpRoom(t, a, "[{0-3 1} {4-7 0}]")
+
+		if err := a.UseClass("hp", cpuset.MustParse("0-3")); err != nil {
+			t.Fatalf("UseClass: %v", err)
+		}
+		checkHpRoom(t, a, "[{0-3 0} {4-7 0}]")
+
+		if err := a.UseClass("lp", cpuset.MustParse("1-3")); err != nil {
+			t.Fatalf("UseClass: %v", err)
+		}
+		checkHpRoom(t, a, "[{0-3 2} {4-7 0}]")
+	})
+
+	t.Run("CPUs outside allowed use HP room", func(t *testing.T) {
+		a := configure(t, pctClasses, cpuset.MustParse("0-2,4-7"))
+		checkHpRoom(t, a, "[{0-2 2} {4-7 0}]")
+
+		a = configure(t, pctClasses, cpuset.MustParse("0-1,4-7"))
+		checkHpRoom(t, a, "[{0-1 1} {4-7 0}]")
+	})
+
+	t.Run("assoc-only mode", func(t *testing.T) {
+		clos := 1
+		a := configure(t, []*policyapi.CPUClass{{Name: "c1", SstClosID: &clos}}, cpuset.MustParse("0-7"))
+		if rooms := a.HpRoom(); rooms != nil {
+			t.Errorf("HpRoom() = %v, want nil", rooms)
+		}
+	})
+
+	t.Run("no LP class", func(t *testing.T) {
+		a := configure(t, pctClasses[:1], cpuset.MustParse("0-7"))
+		if rooms := a.HpRoom(); rooms != nil {
+			t.Errorf("HpRoom() = %v, want nil", rooms)
+		}
+	})
+
+	t.Run("no PCT", func(t *testing.T) {
+		a := configure(t, []*policyapi.CPUClass{{Name: "plain"}}, cpuset.MustParse("0-7"))
+		if rooms := a.HpRoom(); rooms != nil {
+			t.Errorf("HpRoom() = %v, want nil", rooms)
+		}
+	})
+
+	t.Run("nil allocator", func(t *testing.T) {
+		var a *Allocator
+		if rooms := a.HpRoom(); rooms != nil {
+			t.Errorf("HpRoom() = %v, want nil", rooms)
+		}
+	})
+}
+
+// TestHpRoomMock runs HpRoom on the OVERRIDE_SST mock. Package 0 has
+// two punits. The second punit has no HP CPUs. Package 1 sets its HP
+// count without a punit list.
+func TestHpRoomMock(t *testing.T) {
+	t.Setenv(sstOverrideEnvVar, `{"supported": true, "packages": [
+		{"id": 0, "cpus": "0-7", "punits": [
+			{"id": 0, "cpus": "0-3", "max_hp_cpus": 4, "guaranteed_hp_cpus": 2},
+			{"id": 1, "cpus": "4-7"}]},
+		{"id": 1, "cpus": "8-15", "max_hp_cpus": 3}]}`)
+	t.Setenv(sstOverrideStateDirVar, t.TempDir())
+
+	a, err := NewAllocator(newTwoPackageFakeSys(), false)
+	if err != nil {
+		t.Fatalf("NewAllocator: %v", err)
+	}
+	classes := []*policyapi.CPUClass{
+		{Name: "hp", PctPriority: "high"},
+		{Name: "lp", PctPriority: "low"},
+	}
+	if err := a.Configure(classes, cpuset.MustParse("0-15")); err != nil {
+		t.Fatalf("Configure: %v", err)
+	}
+	if err := a.UseClass("hp", cpuset.MustParse("0,8")); err != nil {
+		t.Fatalf("UseClass: %v", err)
+	}
+	checkHpRoom(t, a, "[{0-3 1} {4-7 0} {8-15 2}]")
 }
