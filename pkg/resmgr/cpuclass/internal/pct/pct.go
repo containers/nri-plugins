@@ -521,6 +521,22 @@ func (a *Allocator) FreeClassCapacity(className string, held cpuset.CPUSet) int 
 	return total
 }
 
+// HpRoom returns the HP room left in each punit, in punit order. The
+// room is the punit's guaranteed HP CPU count minus its CPUs in an HP
+// class. The room is at most the punit's CPU count and at least 0.
+// HpRoom returns nil when PCT does not run in managed mode.
+func (a *Allocator) HpRoom() []types.HpRoom {
+	if a == nil || a.mode != pctModeManaged {
+		return nil
+	}
+	rooms := make([]types.HpRoom, 0, len(a.punits))
+	for idx, pu := range a.punits {
+		left := min(pu.GuaranteedHpCpus-a.hpUsed[idx].Size(), pu.CPUs.Size())
+		rooms = append(rooms, types.HpRoom{CPUs: pu.CPUs, Left: max(left, 0)})
+	}
+	return rooms
+}
+
 // useClass associates the given CPUs to the CLOS chosen for className.
 // In managed mode, CPUs whose className is not a PCT class are
 // associated to the fallback CLOS. In assoc-only mode such CPUs are

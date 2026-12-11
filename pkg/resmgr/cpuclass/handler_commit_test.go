@@ -404,3 +404,10 @@ func TestUncoreMinRestoredWhileMaxRemains(t *testing.T) {
 		t.Errorf("uncore max = %d, want 2_000_000 (kept)", got)
 	}
 }
+
+func TestPctHpRoomNilHandler(t *testing.T) {
+	var h *Handler
+	if rooms := h.PctHpRoom(); rooms != nil {
+		t.Errorf("PctHpRoom() = %v, want nil", rooms)
+	}
+}

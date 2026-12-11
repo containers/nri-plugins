@@ -176,6 +176,15 @@ func (h *Handler) PctActive() bool {
 	return h != nil && h.pct != nil && h.pct.Active()
 }
 
+// PctHpRoom returns the HP room left in each punit. It returns nil
+// when PCT does not run in managed mode.
+func (h *Handler) PctHpRoom() []types.HpRoom {
+	if h == nil || h.pct == nil {
+		return nil
+	}
+	return h.pct.HpRoom()
+}
+
 // Configure (re)applies a configuration spec. Idempotent: may be
 // called repeatedly with changed classes, turbo-domain mode, or
 // allowed set.

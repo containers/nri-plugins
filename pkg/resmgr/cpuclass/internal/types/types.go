@@ -96,6 +96,15 @@ type AllocationHints struct {
 	Avoid  []CpuPreference
 }
 
+// HpRoom is the PCT high priority room left in one punit.
+type HpRoom struct {
+	// CPUs are the punit's CPUs inside the allowed set.
+	CPUs cpuset.CPUSet
+	// Left is the number of CPUs the punit can still put in an HP
+	// class.
+	Left int
+}
+
 // CPUSet aliases cpuset.CPUSet for callers that want to refer to it
 // via this package without re-importing pkg/utils/cpuset.
 type CPUSet = cpuset.CPUSet
