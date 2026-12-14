@@ -35,7 +35,9 @@ package topologyaware
 // device has an HP device next to it, with the same CPUs. PCT keeps the top
 // turbo frequency for a limited number of HP CPUs in each punit, a package or
 // a die. So the capacity of an HP device sums, over its punits, the smaller
-// of its free CPUs in the punit and the HP room left there.
+// of its free CPUs in the punit and the HP room left there. A claim on an HP
+// device gets the HP class. From each punit, it gets at most as many CPUs as
+// the room left there.
 //
 // We also publish memory devices for each NUMA node with memory, each socket
 // and the machine. A memory device has one memory type only. A socket or the
@@ -1052,14 +1054,22 @@ func (p *policy) claimMemoryPolicies(results []resourceapi.DeviceRequestAllocati
 }
 
 // claimCPUClasses returns each claim result's CPU class, or nil if no result
-// has a class. It fails if a class is unknown or a claim may not use it. It
-// also fails if a result on a memory device gets a class, or if two configs
-// give a result different classes. The scheduler picks the devices for the
-// CPU class that a DeviceClass names. So a claim config must not change that
-// class.
+// has a class. A result on an HP device has the HP class. It fails if a class
+// is unknown or a claim may not use it. It also fails if a result on a memory
+// device or an HP device gets a class, or if two configs give a result
+// different classes. The scheduler picks the devices for the CPU class that a
+// DeviceClass names. So a claim config must not change that class.
 func (p *policy) claimCPUClasses(reqs []draRequest, results []resourceapi.DeviceRequestAllocationResult,
 	configs []resourceapi.DeviceAllocationConfiguration) ([]string, error) {
 	var classes []string
+	for j, req := range reqs {
+		if req.hp {
+			if classes == nil {
+				classes = make([]string, len(results))
+			}
+			classes[j] = p.hpClass
+		}
+	}
 	for i, config := range configs {
 		cfg, err := decodeClaimConfig(config.Opaque.Parameters.Raw)
 		if err != nil {
@@ -1074,6 +1084,10 @@ func (p *policy) claimCPUClasses(reqs []draRequest, results []resourceapi.Device
 			}
 			if reqs[j].memory != nil {
 				return nil, fmt.Errorf("config %d sets CPU class %q for result %d on memory device %s",
+					i, cfg.CPUClass, j, r.Device)
+			}
+			if reqs[j].hp {
+				return nil, fmt.Errorf("config %d sets CPU class %q for result %d on HP device %s: the device gives the HP class",
 					i, cfg.CPUClass, j, r.Device)
 			}
 			if err := checkClaimClass(opt.CPUClasses, cfg.CPUClass); err != nil {
@@ -1216,13 +1230,15 @@ func (p *policy) applyMemoryPolicy(c cache.Container, mpol *cfgapi.MemoryPolicy,
 
 // draRequest is what one allocation result requests. A result on a CPU device
 // requests CPUs. A result on a memory device requests bytes. memory is the
-// group of the memory device. It is nil for a CPU device.
+// group of the memory device. It is nil for a CPU device. hp is true for a
+// result on an HP device.
 type draRequest struct {
 	device     string
 	deviceCPUs cpuset.CPUSet
 	cpus       int
 	memory     *draMemGroup
 	bytes      int64
+	hp         bool
 }
 
 // draRequests translates claim allocation results into draRequests. held is
@@ -1250,10 +1266,6 @@ func (p *policy) draRequests(results []resourceapi.DeviceRequestAllocationResult
 		if !ok {
 			return nil, fmt.Errorf("result %d: unknown device %q", i, r.Device)
 		}
-		if strings.HasSuffix(r.Device, draHPSuffix) {
-			return nil, fmt.Errorf("result %d: claims on HP device %s are not implemented", i, r.Device)
-		}
-
 		q, ok := r.ConsumedCapacity[draCapacityCPU]
 		if !ok {
 			return nil, fmt.Errorf("result %d consumed no %s", i, draCapacityCPU)
@@ -1268,7 +1280,7 @@ func (p *policy) draRequests(results []resourceapi.DeviceRequestAllocationResult
 				i, n, r.Device, offered)
 		}
 
-		reqs = append(reqs, draRequest{device: r.Device, deviceCPUs: deviceCPUs, cpus: int(n)})
+		reqs = append(reqs, draRequest{device: r.Device, deviceCPUs: deviceCPUs, cpus: int(n), hp: p.isHPDevice(r.Device)})
 	}
 	return reqs, nil
 }
@@ -1276,8 +1288,8 @@ func (p *policy) draRequests(results []resourceapi.DeviceRequestAllocationResult
 // draDeviceCPUs returns the grantable CPUs of the device, or false for an
 // unknown device. An HP device has the CPUs of its CPU device.
 func (p *policy) draDeviceCPUs(device string) (cpuset.CPUSet, bool) {
-	if name, ok := strings.CutSuffix(device, draHPSuffix); ok && p.hpClass != "" {
-		device = name
+	if p.isHPDevice(device) {
+		device = strings.TrimSuffix(device, draHPSuffix)
 	}
 	for _, group := range p.cpuGroups {
 		if group.name == device {
@@ -1285,6 +1297,12 @@ func (p *policy) draDeviceCPUs(device string) (cpuset.CPUSet, bool) {
 		}
 	}
 	return cpuset.New(), false
+}
+
+// isHPDevice tells whether the device is an HP device. There are none
+// without an HP class.
+func (p *policy) isHPDevice(device string) bool {
+	return p.hpClass != "" && strings.HasSuffix(device, draHPSuffix)
 }
 
 // draMemGroup returns the group of the memory device of result i, or false if
@@ -1337,28 +1355,58 @@ func (p *policy) allocateClaim(reqs []draRequest, move bool) (*claim, error) {
 		return reqs[a].deviceCPUs.Size() - reqs[b].deviceCPUs.Size()
 	})
 
-	// Each request picks from what the earlier ones left.
-	cpus := cpuset.New()
+	// Each request picks from what the earlier ones left. The CPUs of earlier
+	// requests on HP devices do not have the HP class yet. So the HP room left
+	// does not count them.
+	cpus, hpCPUs := cpuset.New(), cpuset.New()
 	c := &claim{results: make([]cpuset.CPUSet, len(reqs)), devices: make([]string, len(reqs))}
 	moved := map[string]*claim{}
-	for _, i := range order {
+	// pick returns the CPUs for request k, none of them in keep. The CPUs in
+	// keep take HP room. If move is true and pick finds too few free CPUs, it
+	// moves claims off the CPUs the request needs and tries again.
+	pick := func(k int, keep cpuset.CPUSet) (cpuset.CPUSet, error) {
+		req := reqs[order[k]]
+		taken, hpTaken := cpus.Union(keep), hpCPUs.Union(keep)
+		try := func() (cpuset.CPUSet, error) {
+			if req.hp {
+				return p.pickHPCPUs(req, taken, hpTaken)
+			}
+			return p.pickCPUs(req, taken)
+		}
+		picked, err := try()
+		if err != nil && move {
+			short := req.cpus - p.availableCPUs(req.deviceCPUs, taken).Size()
+			p.moveClaimsOff(req.deviceCPUs, req.deviceCPUs, short, taken, moved)
+			picked, err = try()
+		}
+		return picked, err
+	}
+	for k, i := range order {
 		req := reqs[i]
 		c.devices[i] = req.device
 		if req.memory != nil {
 			c.results[i] = cpuset.New()
 			continue
 		}
-		picked, err := p.pickCPUs(req, cpus)
-		if err != nil && move {
-			short := req.cpus - p.availableCPUs(req.deviceCPUs, cpus).Size()
-			p.moveClaimsOff(req.deviceCPUs, req.deviceCPUs, short, cpus, moved)
-			picked, err = p.pickCPUs(req, cpus)
+		// An ordinary request first tries to leave the later HP requests the
+		// CPUs they would pick, because they can use only CPUs in the HP
+		// room. It can move claims to do so.
+		keep := cpuset.New()
+		if !req.hp {
+			keep = p.pickHPAhead(reqs, order[k+1:], cpus, hpCPUs)
+		}
+		picked, err := pick(k, keep)
+		if err != nil && !keep.IsEmpty() {
+			picked, err = pick(k, cpuset.New())
 		}
 		if err != nil {
 			p.swapClaims(moved)
 			return nil, err
 		}
 		cpus = cpus.Union(picked)
+		if req.hp {
+			hpCPUs = hpCPUs.Union(picked)
+		}
 		c.results[i] = picked
 	}
 
@@ -1373,6 +1421,22 @@ func (p *policy) allocateClaim(reqs []draRequest, move bool) (*claim, error) {
 		c.moves[uid] = claimMove{from: from, to: p.allocations.claims[uid]}
 	}
 	return c, nil
+}
+
+// pickHPAhead returns the CPUs that the HP requests reqs[i], for each i in
+// later, would pick now, none of them in taken. The CPUs in hpTaken take HP
+// room.
+func (p *policy) pickHPAhead(reqs []draRequest, later []int, taken, hpTaken cpuset.CPUSet) cpuset.CPUSet {
+	keep := cpuset.New()
+	for _, i := range later {
+		if !reqs[i].hp {
+			continue
+		}
+		if picked, err := p.pickHPCPUs(reqs[i], taken.Union(keep), hpTaken.Union(keep)); err == nil {
+			keep = keep.Union(picked)
+		}
+	}
+	return keep
 }
 
 // reserveClaim reserves a grant of all CPUs of the claim's results for it,
@@ -1754,6 +1818,82 @@ func (p *policy) pickCPUs(req draRequest, taken cpuset.CPUSet) (cpuset.CPUSet, e
 		return cpuset.New(), fmt.Errorf("device %s: %w", req.device, err)
 	}
 	return cpus, nil
+}
+
+// pickHPCPUs returns as many free CPUs of the HP device as the request asks
+// for, none of them in taken. It takes from each punit at most the HP room
+// left there. The CPUs in picked do not have the HP class yet. So it takes
+// them off the room. It tries the CPU sets that the PCT hints prefer before
+// the other CPUs.
+func (p *policy) pickHPCPUs(req draRequest, taken, picked cpuset.CPUSet) (cpuset.CPUSet, error) {
+	rooms := p.cpuClasses.PctHpRoom()
+	for i := range rooms {
+		rooms[i].Left = max(rooms[i].Left-rooms[i].CPUs.Intersection(picked).Size(), 0)
+	}
+	hints := p.cpuClasses.Hints(cpuclass.AllocationIntent{
+		ClassName:      p.hpClass,
+		CurrentCpus:    cpuset.New(),
+		FreeCpus:       p.availableCPUs(req.deviceCPUs, taken),
+		RequestedCount: req.cpus,
+	})
+	for _, pref := range hints.Prefer {
+		for _, hinted := range pref.Cpus {
+			in := req
+			in.deviceCPUs = req.deviceCPUs.Intersection(hinted)
+			if cpus, err := p.pickInRoom(in, taken, rooms); err == nil {
+				return cpus, nil
+			}
+		}
+	}
+	return p.pickInRoom(req, taken, rooms)
+}
+
+// pickInRoom returns as many free CPUs of the device as the request asks for,
+// none of them in taken, and from each punit at most its room. The punits with
+// the most room for the request give their CPUs first. So the request gets
+// the CPUs of one punit if one has enough room.
+func (p *policy) pickInRoom(req draRequest, taken cpuset.CPUSet, rooms []cpuclass.HpRoom) (cpuset.CPUSet, error) {
+	type punit struct {
+		cpus cpuset.CPUSet
+		n    int
+	}
+	var punits []punit
+	for _, room := range rooms {
+		cpus := req.deviceCPUs.Intersection(room.CPUs)
+		if cpus.IsEmpty() {
+			continue
+		}
+		if n := min(p.availableCPUs(cpus, taken).Size(), room.Left); n > 0 {
+			punits = append(punits, punit{cpus: cpus, n: n})
+		}
+	}
+	slices.SortStableFunc(punits, func(a, b punit) int { return b.n - a.n })
+
+	picked := cpuset.New()
+	for _, pu := range punits {
+		left := req.cpus - picked.Size()
+		if left == 0 {
+			break
+		}
+		// The punits of a pool share the free CPUs of the pool. So the CPUs
+		// picked in other punits can leave fewer CPUs free here.
+		n := min(left, pu.n, p.availableCPUs(pu.cpus, taken.Union(picked)).Size())
+		if n == 0 {
+			continue
+		}
+		in := req
+		in.deviceCPUs, in.cpus = pu.cpus, n
+		cpus, err := p.pickCPUs(in, taken.Union(picked))
+		if err != nil {
+			return cpuset.New(), err
+		}
+		picked = picked.Union(cpus)
+	}
+	if picked.Size() < req.cpus {
+		return cpuset.New(), fmt.Errorf("device %s: %d CPUs requested, only %d free in the HP room",
+			req.device, req.cpus, picked.Size())
+	}
+	return picked, nil
 }
 
 // claimableCPUs returns the CPUs among cpus which a claim can get now from

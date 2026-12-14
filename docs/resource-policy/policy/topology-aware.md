@@ -1643,8 +1643,8 @@ An HP device has the attributes of its CPU device. It also has the attribute
 `pctPriority` with the value `high`. The name has no domain, so the attribute
 is in the driver domain, `topology-aware.nri.io`. With
 `DRAListTypeAttributes`, the `cpuClasses` attribute of an HP device lists
-only the HP class. CPU devices have no `pctPriority`. The policy does not
-prepare claims on HP devices yet. It refuses them with an error.
+only the HP class. CPU devices have no `pctPriority`. A claim on an HP device
+gets the HP class, as [HP Claims](#hp-claims) describes.
 
 The limit of 48 attribute values that [Devices](#devices) describes holds for
 HP devices too. The policy counts the HP devices for every configuration with
@@ -2021,6 +2021,29 @@ Preparing fails in these cases. The pod events say why.
   `irqAffinity`, a later config overrides an earlier one. For `cpuClass`, it
   does not. The scheduler picked the devices for the CPU class that the
   `DeviceClass` names. So the claim's own config must not change that class.
+
+### HP Claims
+
+A claim on an [HP device](#hp-devices) gets the HP class on its CPUs. The HP
+class is the class with `pctPriority: high`. The claim needs no `cpuClass`
+for it. When the kubelet prepares the claim, the policy associates its CPUs
+to the HP CLOS. When the claim is released, its CPUs get the
+`sharedPoolCPUClass`. Their punits then get the HP room back.
+
+The policy takes the CPUs of an HP claim only from punits with HP room left.
+From each punit, it takes at most the room left there. So a claim on
+`cpudevmachinehp` can get CPUs of two sockets when no socket has room for all
+of them. Of the CPUs within the room, the policy prefers those that PCT
+suggests for the HP class.
+
+Preparing an HP claim fails in these cases. The pod events say why.
+
+- The config sets `cpuClass` for a request on an HP device. The HP device
+  already gives the HP class.
+- The device punits have less HP room left than the request asks for. The
+  scheduler knows only the published capacity. Two claims that it allocates
+  before the policy publishes the devices again can together ask for more
+  than the room.
 
 ### IRQ Affinity of a Claim
 
