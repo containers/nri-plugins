@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	resourceapi "k8s.io/api/resource/v1"
 
@@ -78,17 +79,34 @@ func (p *policy) checkClaimClass(name string) error {
 }
 
 // checkHeldClasses returns an error if a DRA claim holds a CPU class that a
-// claim may not use in the configuration in opt.
+// claim may not use in the configuration in opt. A result on an HP device may
+// hold only the HP class.
 func (p *policy) checkHeldClasses(claims map[string]*claim) error {
 	for _, uid := range slices.Sorted(maps.Keys(claims)) {
-		for _, class := range claims[uid].classes {
+		c := claims[uid]
+		for i, class := range c.classes {
 			if class == "" {
 				continue
 			}
-			if err := p.checkClaimClass(class); err != nil {
+			check := p.checkClaimClass
+			if i < len(c.devices) && strings.HasSuffix(c.devices[i], draHPSuffix) {
+				check = checkHPClass
+			}
+			if err := check(class); err != nil {
 				return policyError("DRA claim %s holds a CPU class: %w", uid, err)
 			}
 		}
+	}
+	return nil
+}
+
+// checkHPClass returns an error unless the CPU class has pctPriority high in
+// the configuration in opt.
+func checkHPClass(name string) error {
+	if !slices.ContainsFunc(opt.CPUClasses, func(cc *cfgapi.CPUClass) bool {
+		return cc.Name == name && cc.PctPriority == "high"
+	}) {
+		return fmt.Errorf("CPU class %q is not the HP class", name)
 	}
 	return nil
 }

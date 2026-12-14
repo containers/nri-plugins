@@ -37,7 +37,7 @@ package topologyaware
 // a die. So the capacity of an HP device sums, over its punits, the smaller
 // of its free CPUs in the punit and the HP room left there. A claim on an HP
 // device gets the HP class. From each punit, it gets at most as many CPUs as
-// the room left there.
+// the room left there. A moved HP claim gets its new CPUs within the room too.
 //
 // We also publish memory devices for each NUMA node with memory, each socket
 // and the machine. A memory device has one memory type only. A socket or the
@@ -1321,7 +1321,7 @@ func (p *policy) allocateClaim(reqs []draRequest, move bool) (*claim, error) {
 	cpus, hpCPUs := cpuset.New(), cpuset.New()
 	pick := func(req draRequest) (cpuset.CPUSet, error) {
 		if req.hp {
-			return p.pickHPCPUs(req, cpus, hpCPUs)
+			return p.pickHPCPUs(req, cpus, p.hpRooms(hpCPUs, cpuset.New()))
 		}
 		return p.pickCPUs(req, cpus)
 	}
@@ -1337,7 +1337,7 @@ func (p *policy) allocateClaim(reqs []draRequest, move bool) (*claim, error) {
 		picked, err := pick(req)
 		if err != nil && move {
 			short := req.cpus - p.availableCPUs(req.deviceCPUs, cpus).Size()
-			p.moveClaimsOff(req.deviceCPUs, req.deviceCPUs, short, cpus, moved)
+			p.moveClaimsOff(req.deviceCPUs, req.deviceCPUs, short, cpus, hpCPUs, moved)
 			picked, err = pick(req)
 		}
 		if err != nil {
@@ -1377,8 +1377,10 @@ func (p *policy) reserveClaim(c *claim) error {
 // moveClaimsOff moves claims on devices larger than box off the CPUs in
 // target, to other CPUs of their devices outside box, none of them in taken,
 // until n more CPUs of target are free or no claim can move. target is part of
-// box. moved gets the claims as they were before their first move.
-func (p *policy) moveClaimsOff(box, target cpuset.CPUSet, n int, taken cpuset.CPUSet, moved map[string]*claim) {
+// box. The CPUs in hpTaken are part of taken. They do not have the HP class
+// yet. They still take HP room. moved gets the claims as they were before
+// their first move.
+func (p *policy) moveClaimsOff(box, target cpuset.CPUSet, n int, taken, hpTaken cpuset.CPUSet, moved map[string]*claim) {
 	for _, uid := range slices.Sorted(maps.Keys(p.allocations.claims)) {
 		for i := range p.allocations.claims[uid].results {
 			if n <= 0 {
@@ -1389,7 +1391,7 @@ func (p *policy) moveClaimsOff(box, target cpuset.CPUSet, n int, taken cpuset.CP
 				continue
 			}
 			// A result gives up only as many CPUs as are still needed.
-			give, replace := p.moveResult(c.devices[i], c.prio(i), c.results[i], box, target, n, taken, moved)
+			give, replace := p.moveResult(c.devices[i], c.prio(i), c.results[i], box, target, n, taken, hpTaken, moved)
 			if give.IsEmpty() {
 				continue
 			}
@@ -1415,23 +1417,36 @@ func (p *policy) moveClaimsOff(box, target cpuset.CPUSet, n int, taken cpuset.CP
 // with, none of them in taken. If too few of those are free, it first moves
 // claims on larger devices off them. The replacing CPUs leave the free CPUs of
 // target free. It returns no CPUs if none are free. The result keeps the CPUs
-// of its priority prio and gets new CPUs of that priority if it can.
+// of its priority prio and gets new CPUs of that priority if it can. A result
+// on an HP device gets new CPUs only within the HP room. The CPUs in hpTaken
+// take HP room.
 func (p *policy) moveResult(device, prio string, held, box, target cpuset.CPUSet, n int,
-	taken cpuset.CPUSet, moved map[string]*claim) (cpuset.CPUSet, cpuset.CPUSet) {
+	taken, hpTaken cpuset.CPUSet, moved map[string]*claim) (cpuset.CPUSet, cpuset.CPUSet) {
 	give := held.Intersection(target)
 	if give.IsEmpty() {
 		return cpuset.New(), cpuset.New()
 	}
 	deviceCPUs, _ := p.draDeviceCPUs(device)
-	other := draRequest{device: device, deviceCPUs: deviceCPUs.Difference(box), prio: prio}
+	other := draRequest{device: device, deviceCPUs: deviceCPUs.Difference(box), prio: prio, hp: p.isHPDevice(device)}
 	// Taking the free CPUs of target here keeps the CPUs of other from using
 	// up the spare CPUs of shared containers which target needs.
 	taken = taken.Union(p.availableCPUs(target, taken))
 	want := min(n, give.Size())
 	if short := want - p.availableCPUs(other.deviceCPUs, taken).Size(); short > 0 {
-		p.moveClaimsOff(deviceCPUs, other.deviceCPUs, short, taken, moved)
+		p.moveClaimsOff(deviceCPUs, other.deviceCPUs, short, taken, hpTaken, moved)
 	}
 	other.cpus = min(want, p.availableCPUs(other.deviceCPUs, taken).Size())
+	// The CPUs that the result gives up leave the HP class. So they add to
+	// the HP room. The result gives up only as many CPUs as it gets. Adding
+	// all of give to the room is still right. A box is a NUMA node or a
+	// socket. It is inside one punit or holds whole punits. The new CPUs are
+	// outside box. So a punit with new CPUs has all of give or none of it.
+	var rooms []cpuclass.HpRoom
+	if other.hp {
+		rooms = p.hpRooms(hpTaken, give)
+		_, inRoom := p.hpPunits(other, taken, rooms)
+		other.cpus = min(other.cpus, inRoom)
+	}
 	if other.cpus == 0 {
 		return cpuset.New(), cpuset.New()
 	}
@@ -1443,7 +1458,13 @@ func (p *policy) moveResult(device, prio string, held, box, target cpuset.CPUSet
 			return cpuset.New(), cpuset.New()
 		}
 	}
-	replace, err := p.pickCPUs(other, taken)
+	var replace cpuset.CPUSet
+	var err error
+	if other.hp {
+		replace, err = p.pickHPCPUs(other, taken, rooms)
+	} else {
+		replace, err = p.pickCPUs(other, taken)
+	}
 	if err != nil {
 		log.Errorf("failed to pick CPUs to move to: %v", err)
 		return cpuset.New(), cpuset.New()
@@ -1545,7 +1566,8 @@ func (p *policy) moveClaim(uid string, c *claim, why error) error {
 				why, c.devices[i], i, cpus)
 		}
 		old = old.Union(cpus)
-		reqs = append(reqs, draRequest{device: c.devices[i], deviceCPUs: deviceCPUs, cpus: cpus.Size(), prio: c.prio(i)})
+		reqs = append(reqs, draRequest{device: c.devices[i], deviceCPUs: deviceCPUs, cpus: cpus.Size(), prio: c.prio(i),
+			hp: p.isHPDevice(c.devices[i])})
 	}
 
 	// No container runs on the claims yet, so moved claims need no repinning.
@@ -1769,16 +1791,23 @@ func (p *policy) pickCPUs(req draRequest, taken cpuset.CPUSet) (cpuset.CPUSet, e
 	return cpus, nil
 }
 
-// pickHPCPUs returns as many free CPUs of the HP device as the request asks
-// for, none of them in taken. It takes from each punit at most the HP room
-// left there. The CPUs in picked do not have the HP class yet. So it takes
-// them off the room. It tries the CPU sets that the PCT hints prefer before
-// the other CPUs.
-func (p *policy) pickHPCPUs(req draRequest, taken, picked cpuset.CPUSet) (cpuset.CPUSet, error) {
+// hpRooms returns the HP room left in each punit. The CPUs in picked do not
+// have the HP class yet. Still, they take room. The CPUs in freed are about to
+// leave the HP class. So they add to the room.
+func (p *policy) hpRooms(picked, freed cpuset.CPUSet) []cpuclass.HpRoom {
 	rooms := p.cpuClasses.PctHpRoom()
-	for i := range rooms {
-		rooms[i].Left = max(rooms[i].Left-rooms[i].CPUs.Intersection(picked).Size(), 0)
+	for i, room := range rooms {
+		left := room.Left - room.CPUs.Intersection(picked).Size() + room.CPUs.Intersection(freed).Size()
+		rooms[i].Left = max(left, 0)
 	}
+	return rooms
+}
+
+// pickHPCPUs returns as many free CPUs of the HP device as the request asks
+// for, none of them in taken. It takes from each punit at most its room in
+// rooms. It tries the CPU sets that the PCT hints prefer before the other
+// CPUs.
+func (p *policy) pickHPCPUs(req draRequest, taken cpuset.CPUSet, rooms []cpuclass.HpRoom) (cpuset.CPUSet, error) {
 	hints := p.cpuClasses.Hints(cpuclass.AllocationIntent{
 		ClassName:      p.hpClass,
 		CurrentCpus:    cpuset.New(),
@@ -1797,16 +1826,18 @@ func (p *policy) pickHPCPUs(req draRequest, taken, picked cpuset.CPUSet) (cpuset
 	return p.pickInRoom(req, taken, rooms)
 }
 
-// pickInRoom returns as many free CPUs of the device as the request asks for,
-// none of them in taken, and from each punit at most its room. The punits with
-// the most room for the request give their CPUs first. So the request gets
-// the CPUs of one punit if one has enough room.
-func (p *policy) pickInRoom(req draRequest, taken cpuset.CPUSet, rooms []cpuclass.HpRoom) (cpuset.CPUSet, error) {
-	type punit struct {
-		cpus cpuset.CPUSet
-		n    int
-	}
-	var punits []punit
+// hpPunit is the part of a device in one punit. n is how many of these CPUs a
+// request can get within the HP room.
+type hpPunit struct {
+	cpus cpuset.CPUSet
+	n    int
+}
+
+// hpPunits returns the parts of the request's device that have HP room for
+// the request, one part per punit. It also returns how many CPUs the request
+// can get from these parts. The CPUs in taken do not count.
+func (p *policy) hpPunits(req draRequest, taken cpuset.CPUSet, rooms []cpuclass.HpRoom) ([]hpPunit, int) {
+	var punits []hpPunit
 	total := 0
 	for _, room := range rooms {
 		cpus := req.deviceCPUs.Intersection(room.CPUs)
@@ -1814,15 +1845,24 @@ func (p *policy) pickInRoom(req draRequest, taken cpuset.CPUSet, rooms []cpuclas
 			continue
 		}
 		if n := min(p.availableCPUs(cpus, taken).Size(), room.Left); n > 0 {
-			punits = append(punits, punit{cpus: cpus, n: n})
+			punits = append(punits, hpPunit{cpus: cpus, n: n})
 			total += n
 		}
 	}
+	return punits, total
+}
+
+// pickInRoom returns as many free CPUs of the device as the request asks for,
+// none of them in taken, and from each punit at most its room. The punits with
+// the most room for the request give their CPUs first. So the request gets
+// the CPUs of one punit if one has enough room.
+func (p *policy) pickInRoom(req draRequest, taken cpuset.CPUSet, rooms []cpuclass.HpRoom) (cpuset.CPUSet, error) {
+	punits, total := p.hpPunits(req, taken, rooms)
 	if total < req.cpus {
 		return cpuset.New(), fmt.Errorf("device %s: %d CPUs requested, only %d free in the HP room",
 			req.device, req.cpus, total)
 	}
-	slices.SortStableFunc(punits, func(a, b punit) int { return b.n - a.n })
+	slices.SortStableFunc(punits, func(a, b hpPunit) int { return b.n - a.n })
 
 	picked := cpuset.New()
 	for _, pu := range punits {

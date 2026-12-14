@@ -2008,6 +2008,10 @@ of them. Of the CPUs within the room, the policy prefers those that PCT
 suggests for the HP class. A `cpuPriority` in the claim config is a
 preference inside these limits.
 
+Like any other claim, an HP claim can move to other CPUs of its device. Its
+new CPUs get the HP class. They also stay within the HP room. So an HP claim
+moves to another punit only as many CPUs as that punit has room for.
+
 Preparing an HP claim fails in these cases. The pod events say why.
 
 - The config sets `cpuClass` for a request on an HP device. The HP device
