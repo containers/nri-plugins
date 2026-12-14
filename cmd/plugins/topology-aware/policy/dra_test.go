@@ -15,6 +15,7 @@
 package topologyaware
 
 import (
+	"encoding/json"
 	"fmt"
 	"maps"
 	"os"
@@ -5913,15 +5914,19 @@ func draTestHPConfig(classes ...*cfgapi.CPUClass) *cfgapi.Config {
 	return cfg
 }
 
-// draTestHPPolicy returns a policy on the n4c16 VM with PCT in managed mode
-// and the HP class. Socket i has hp[i] guaranteed HP CPUs. The class
+// draTestHPPolicy returns a policy on the n4c16 VM with PCT in managed mode,
+// the HP class and a class with pctPriority low. So the CPUs outside the HP
+// class are on the LP CLOS. Socket i has hp[i] guaranteed HP CPUs. The class
 // handler runs dry.
 func draTestHPPolicy(t *testing.T, hp ...int) (*policy, *draTestOwner) {
 	t.Helper()
 	draTestClassLog(t)
 	sys := harness.NewMachine(t, draTestN4c16, harness.Host{})
 	draTestPCT(t, sys, hp...)
-	return draTestPolicy(t, sys, draTestHPConfig(&cfgapi.CPUClass{Name: draTestHPClass, PctPriority: "high"}))
+	return draTestPolicy(t, sys, draTestHPConfig(
+		&cfgapi.CPUClass{Name: draTestHPClass, PctPriority: "high"},
+		&cfgapi.CPUClass{Name: "lp-cls", PctPriority: "low"},
+	))
 }
 
 // draTestHPCapacities returns the capacity of each published HP device.
@@ -6114,14 +6119,187 @@ func TestDRAHPDeviceAttributes(t *testing.T) {
 	check([]string{draTestHPClass})
 }
 
-// Test that a claim on an HP device is refused for now.
-func TestDRAHPClaimRefused(t *testing.T) {
-	p, _ := draTestHPPolicy(t, 3, 3)
-	_, err := p.AllocateClaim(draTestClaim("a"), []resourceapi.DeviceRequestAllocationResult{
+// draTestHPClos returns the CPUs that the OVERRIDE_SST mock has on the HP
+// CLOS, CLOS 0.
+func draTestHPClos(t *testing.T) cpuset.CPUSet {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(os.Getenv("OVERRIDE_SST_STATE_DIR"), "state.json"))
+	if err != nil {
+		t.Fatalf("failed to read the PCT mock state: %v", err)
+	}
+	var state struct {
+		Packages []struct {
+			Clos []struct {
+				ID   int    `json:"id"`
+				CPUs string `json:"cpus"`
+			} `json:"clos"`
+		} `json:"packages"`
+	}
+	if err := json.Unmarshal(data, &state); err != nil {
+		t.Fatalf("failed to parse the PCT mock state: %v", err)
+	}
+	cpus := cpuset.New()
+	for _, pkg := range state.Packages {
+		for _, clos := range pkg.Clos {
+			if clos.ID == 0 {
+				cpus = cpus.Union(cpuset.MustParse(clos.CPUs))
+			}
+		}
+	}
+	return cpus
+}
+
+// draTestHPRoom returns the HP room left in each socket.
+func draTestHPRoom(p *policy) []int {
+	var left []int
+	for _, room := range p.cpuClasses.PctHpRoom() {
+		left = append(left, room.Left)
+	}
+	return left
+}
+
+// Test that a claim on an HP device gets CPUs on the HP CLOS. Also test that
+// its release gives the room back.
+func TestDRAHPClaim(t *testing.T) {
+	p, owner := draTestHPPolicy(t, 3, 3)
+	full := draTestHPCapacities(owner.devices)
+	if got := draTestHPClos(t); !got.IsEmpty() {
+		t.Fatalf("CPUs %s are on the HP CLOS before any claim", got)
+	}
+
+	if _, err := p.AllocateClaim(draTestClaim("a"), []resourceapi.DeviceRequestAllocationResult{
 		draTestDeviceResult("cpudevnuma000hp", "2"),
-	})
-	if err == nil || !strings.Contains(err.Error(), "not implemented") {
-		t.Errorf("claim on an HP device: got error %v, expected a not implemented error", err)
+	}); err != nil {
+		t.Fatalf("failed to allocate claim: %v", err)
+	}
+	cpus := p.allocations.claims["a"].cpus()
+	if cpus.Size() != 2 || !cpus.IsSubsetOf(p.sys.Node(0).CPUSet()) {
+		t.Errorf("claim holds CPUs %s, expected 2 CPUs of NUMA node 0", cpus)
+	}
+	if got := draTestHPClos(t); !got.Equals(cpus) {
+		t.Errorf("CPUs %s are on the HP CLOS, expected the claimed CPUs %s", got, cpus)
+	}
+	if got, expected := draTestHPRoom(p), []int{1, 3}; !slices.Equal(got, expected) {
+		t.Errorf("HP room left %v, expected %v", got, expected)
+	}
+
+	if err := p.ReleaseClaim("a", false); err != nil {
+		t.Fatalf("failed to release claim: %v", err)
+	}
+	if got := draTestHPClos(t); !got.IsEmpty() {
+		t.Errorf("CPUs %s are on the HP CLOS after the release", got)
+	}
+	if got, expected := draTestHPRoom(p), []int{3, 3}; !slices.Equal(got, expected) {
+		t.Errorf("HP room left %v after the release, expected %v", got, expected)
+	}
+	if got := draTestHPCapacities(owner.devices); !reflect.DeepEqual(got, full) {
+		t.Errorf("published HP capacities %v after the release, expected %v", got, full)
+	}
+}
+
+// Test that claims on HP devices take from each punit at most its room.
+func TestDRAHPClaimRoom(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		hp       []int
+		devices  []string // a result on each device
+		cpus     string   // the CPUs of each result
+		fail     bool
+		sockets  []int // the claimed CPUs in each socket
+		roomLeft []int
+	}{
+		{"claim within the room", []int{3, 3}, []string{"cpudevsocket000hp"}, "3", false, []int{3, 0}, []int{0, 3}},
+		{"claim larger than the room", []int{1, 3}, []string{"cpudevnuma000hp"}, "2", true, nil, []int{1, 3}},
+		{"machine claim over two punits", []int{1, 3}, []string{"cpudevmachinehp"}, "4", false, []int{1, 3}, []int{0, 0}},
+		{"two results larger than the room", []int{3, 3}, []string{"cpudevnuma000hp", "cpudevnuma001hp"}, "2", true,
+			nil, []int{3, 3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := draTestHPPolicy(t, tc.hp...)
+			var results []resourceapi.DeviceRequestAllocationResult
+			for i, device := range tc.devices {
+				r := draTestDeviceResult(device, tc.cpus)
+				r.Request = fmt.Sprintf("cpus%d", i)
+				results = append(results, r)
+			}
+			_, err := p.AllocateClaim(draTestClaim("a"), results)
+			if tc.fail {
+				if err == nil || !strings.Contains(err.Error(), "HP room") {
+					t.Errorf("got error %v, expected a failure for the HP room", err)
+				}
+				if len(p.allocations.claims) != 0 {
+					t.Errorf("refused claim is allocated")
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("failed to allocate claim: %v", err)
+				}
+				cpus := p.allocations.claims["a"].cpus()
+				var sockets []int
+				for _, id := range p.sys.PackageIDs() {
+					sockets = append(sockets, cpus.Intersection(p.sys.Package(id).CPUSet()).Size())
+				}
+				if !slices.Equal(sockets, tc.sockets) {
+					t.Errorf("claim holds CPUs %s, %v in the sockets, expected %v", cpus, sockets, tc.sockets)
+				}
+			}
+			if got := draTestHPRoom(p); !slices.Equal(got, tc.roomLeft) {
+				t.Errorf("HP room left %v, expected %v", got, tc.roomLeft)
+			}
+		})
+	}
+}
+
+// Test that an HP claim and an ordinary claim on one NUMA node get disjoint
+// CPUs. Also test that the devices count the HP claim.
+func TestDRAHPAndCPUClaims(t *testing.T) {
+	p, owner := draTestHPPolicy(t, 3, 3)
+	before := draDeviceSummary(owner.devices)
+
+	if _, err := p.AllocateClaim(draTestClaim("hp"), []resourceapi.DeviceRequestAllocationResult{
+		draTestDeviceResult("cpudevnuma000hp", "2"),
+	}); err != nil {
+		t.Fatalf("failed to allocate HP claim: %v", err)
+	}
+	after := draDeviceSummary(owner.devices)
+	for _, name := range []string{"cpudevnuma000", "cpudevsocket000"} {
+		if got, expected := after[name].cpus, before[name].cpus-2; got != expected {
+			t.Errorf("%s has capacity %d after the HP claim, expected %d", name, got, expected)
+		}
+	}
+	expected := map[string]int64{
+		"cpudevnuma000hp": 3, "cpudevnuma001hp": 1, "cpudevsocket000hp": 1,
+		"cpudevnuma002hp": 3, "cpudevnuma003hp": 3, "cpudevsocket001hp": 3,
+		"cpudevmachinehp": 4,
+	}
+	if got := draTestHPCapacities(owner.devices); !reflect.DeepEqual(got, expected) {
+		t.Errorf("published HP capacities %v after the HP claim, expected %v", got, expected)
+	}
+
+	if _, err := p.AllocateClaim(draTestClaim("cpu"), []resourceapi.DeviceRequestAllocationResult{
+		draTestResult(0, "2"),
+	}); err != nil {
+		t.Fatalf("failed to allocate ordinary claim: %v", err)
+	}
+	hp, cpu := p.allocations.claims["hp"].cpus(), p.allocations.claims["cpu"].cpus()
+	if !hp.Intersection(cpu).IsEmpty() || !hp.Union(cpu).Equals(p.sys.Node(0).CPUSet()) {
+		t.Errorf("HP claim holds CPUs %s and ordinary claim %s, expected them to split NUMA node 0", hp, cpu)
+	}
+	if got := draTestHPClos(t); !got.Equals(hp) {
+		t.Errorf("CPUs %s are on the HP CLOS, expected the CPUs %s of the HP claim", got, hp)
+	}
+}
+
+// Test that a config with a CPU class for a result on an HP device fails the
+// prepare.
+func TestDRAHPClaimCPUClassRefused(t *testing.T) {
+	p, _ := draTestHPPolicy(t, 3, 3)
+	_, err := p.AllocateClaim(
+		draTestClaimWithConfigs("a", draTestCPUClass(resourceapi.AllocationConfigSourceClaim, "lp-cls")),
+		[]resourceapi.DeviceRequestAllocationResult{draTestDeviceResult("cpudevnuma000hp", "2")},
+	)
+	if err == nil || !strings.Contains(err.Error(), "HP device") {
+		t.Errorf("got error %v, expected a failure for the CPU class on an HP device", err)
 	}
 	if len(p.allocations.claims) != 0 {
 		t.Errorf("refused claim is allocated")
