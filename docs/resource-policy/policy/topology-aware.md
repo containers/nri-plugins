@@ -2012,6 +2012,12 @@ Like any other claim, an HP claim can move to other CPUs of its device. Its
 new CPUs get the HP class. They also stay within the HP room. So an HP claim
 moves to another punit only as many CPUs as that punit has room for.
 
+An HP claim holds the HP class. A reconfiguration fails if it renames or
+removes that class. It also fails if the class loses `pctPriority: high`. The
+old configuration then stays. A restart with such a configuration fails too.
+The configuration status names the claim. The saved claims stay. Revert the
+configuration to start the plugin again.
+
 Preparing an HP claim fails in these cases. The pod events say why.
 
 - The config sets `cpuClass` for a request on an HP device. The HP device

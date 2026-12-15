@@ -6451,6 +6451,83 @@ func TestRestoreHPClaim(t *testing.T) {
 	}
 }
 
+// draTestLoseHPClass returns a copy of cfg with the HP class renamed, removed
+// or without pctPriority high.
+func draTestLoseHPClass(cfg *cfgapi.Config, how string) *cfgapi.Config {
+	cfg = cfg.DeepCopy()
+	i := slices.IndexFunc(cfg.CPUClasses, func(cc *cfgapi.CPUClass) bool { return cc.Name == draTestHPClass })
+	switch how {
+	case "renamed":
+		cfg.CPUClasses[i].Name = "hp-new"
+	case "removed":
+		cfg.CPUClasses = slices.Delete(cfg.CPUClasses, i, i+1)
+	case "not high":
+		cfg.CPUClasses[i].PctPriority = ""
+	}
+	return cfg
+}
+
+// Test that a reconfiguration fails when it renames or removes an HP claim's
+// class. It also fails when the class loses pctPriority high. The old
+// configuration stays. The claim's CPUs stay on the HP CLOS.
+func TestReconfigureRefusesHeldHPClass(t *testing.T) {
+	for _, how := range []string{"renamed", "removed", "not high"} {
+		t.Run(how, func(t *testing.T) {
+			p, _ := draTestHPPolicy(t, 3, 3)
+			result := draTestDeviceResult("cpudevnuma000hp", "2")
+			a := allocateClaim(t, p, "a", result)
+
+			err := p.Reconfigure(draTestLoseHPClass(p.cfg, how))
+			if err == nil || !strings.Contains(err.Error(), "DRA claim a holds a CPU class") {
+				t.Fatalf("got error %v, expected one naming claim a", err)
+			}
+			if p.hpClass != draTestHPClass {
+				t.Errorf("HP class %q after a refused reconfiguration, expected %q", p.hpClass, draTestHPClass)
+			}
+			if got := draTestHPClos(t); !got.Equals(a) {
+				t.Errorf("CPUs %s are on the HP CLOS after a refused reconfiguration, expected the CPUs %s of claim a", got, a)
+			}
+			if again := allocateClaim(t, p, "a", result); !again.Equals(a) {
+				t.Errorf("claim a has CPUs %s after a refused reconfiguration, expected %s", again, a)
+			}
+		})
+	}
+}
+
+// Test that a restart fails when its configuration renames or removes a saved
+// HP claim's class. It also fails when the class loses pctPriority high. The
+// saved claim stays. A restart with the old configuration restores it on the
+// HP CLOS.
+func TestRestoreRefusesHeldHPClass(t *testing.T) {
+	for _, how := range []string{"renamed", "removed", "not high"} {
+		t.Run(how, func(t *testing.T) {
+			sys, cfg := draTestHPSystem(t, 3, 3)
+			dir := t.TempDir()
+			p, err := draRestart(t, dir, sys, cfg)
+			if err != nil {
+				t.Fatalf("failed to set up policy: %v", err)
+			}
+			a := allocateClaim(t, p, "a", draTestDeviceResult("cpudevnuma000hp", "2"))
+
+			_, err = draRestart(t, dir, sys, draTestLoseHPClass(cfg, how))
+			if err == nil || !strings.Contains(err.Error(), "DRA claim a holds a CPU class") {
+				t.Fatalf("got error %v, expected one naming claim a", err)
+			}
+
+			p, err = draRestart(t, dir, sys, cfg)
+			if err != nil {
+				t.Fatalf("failed to restart policy with the old configuration: %v", err)
+			}
+			if got := p.allocations.claims["a"].ExclusiveCPUs(); !got.Equals(a) {
+				t.Errorf("claim a has CPUs %s after a restart, expected %s", got, a)
+			}
+			if got := draTestHPClos(t); !got.Equals(a) {
+				t.Errorf("CPUs %s are on the HP CLOS after a restart, expected the CPUs %s of claim a", got, a)
+			}
+		})
+	}
+}
+
 // Test that a restart moves a saved HP claim only within the HP room. The
 // claim has lost its CPUs.
 func TestRestoreClaimsMoveHPClaim(t *testing.T) {
