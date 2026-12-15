@@ -1,4 +1,5 @@
 {{- if .Values.config.dra.enabled }}
+{{- /* The generic class leaves out HP devices, because a claim on an HP device gets the HP class. */}}
 apiVersion: resource.k8s.io/v1
 kind: DeviceClass
 metadata:
@@ -8,7 +9,23 @@ metadata:
 spec:
   selectors:
     - cel:
-        expression: device.driver == "topology-aware.nri.io"
+        expression: >-
+          device.driver == "topology-aware.nri.io" &&
+          !("pctPriority" in device.attributes["topology-aware.nri.io"])
+---
+apiVersion: resource.k8s.io/v1
+kind: DeviceClass
+metadata:
+  name: hp.topology-aware.nri.io
+  labels:
+    {{- include "nri-plugin.labels" . | nindent 4 }}
+spec:
+  selectors:
+    - cel:
+        expression: >-
+          device.driver == "topology-aware.nri.io" &&
+          "pctPriority" in device.attributes["topology-aware.nri.io"] &&
+          device.attributes["topology-aware.nri.io"].pctPriority == "high"
 {{- /* A frequency is set if it is symbolic or has a digit other than 0. The policy reads "0", "0GHz" and "" as unset. */}}
 {{- $freqSet := "(?i)[1-9]|min|base|turbo" }}
 {{- range .Values.config.cpuClasses }}
@@ -22,6 +39,9 @@ spec:
                .turboPriority
                (gt (len (toString .name)) 64)) }}
 {{- $name := printf "%s.topology-aware.nri.io" .name }}
+{{- if eq $name "hp.topology-aware.nri.io" }}
+{{- fail (printf "CPU class %q clashes with the HP DeviceClass %q" .name $name) }}
+{{- end }}
 {{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $name) }}
 {{- fail (printf "CPU class %q gives the invalid DeviceClass name %q" .name $name) }}
 {{- end }}
