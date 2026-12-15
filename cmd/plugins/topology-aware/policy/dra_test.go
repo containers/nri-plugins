@@ -4827,17 +4827,31 @@ func draTestClaimClassesAfterReset(p *policy) map[int]string {
 	return classes
 }
 
-// draTestChangeClass returns a copy of cfg. With how "removed", the copy has
-// no powersave class. With "HP", powersave has pctPriority high. Otherwise the
-// copy only sets colocatePods.
-func draTestChangeClass(cfg *cfgapi.Config, how string) *cfgapi.Config {
+// draTestChangeClass returns a copy of cfg with the class called name changed.
+// With how "removed", the copy has no such class. With "renamed", the class
+// has another name. With "HP", the class has pctPriority high. With "not
+// high", it has no pctPriority. With "turbo priority", it sets turboPriority.
+// With "LP removed", the copy has no class with pctPriority low. With "shared
+// pool", the class is sharedPoolCPUClass. Otherwise the copy only sets
+// colocatePods.
+func draTestChangeClass(cfg *cfgapi.Config, name, how string) *cfgapi.Config {
 	cfg = cfg.DeepCopy()
-	i := slices.IndexFunc(cfg.CPUClasses, func(cc *cfgapi.CPUClass) bool { return cc.Name == "powersave" })
+	i := slices.IndexFunc(cfg.CPUClasses, func(cc *cfgapi.CPUClass) bool { return cc.Name == name })
 	switch how {
 	case "removed":
 		cfg.CPUClasses = slices.Delete(cfg.CPUClasses, i, i+1)
+	case "renamed":
+		cfg.CPUClasses[i].Name += "-new"
 	case "HP":
 		cfg.CPUClasses[i].PctPriority = "high"
+	case "not high":
+		cfg.CPUClasses[i].PctPriority = ""
+	case "turbo priority":
+		cfg.CPUClasses[i].TurboPriority = 1
+	case "LP removed":
+		cfg.CPUClasses = slices.DeleteFunc(cfg.CPUClasses, func(cc *cfgapi.CPUClass) bool { return cc.PctPriority == "low" })
+	case "shared pool":
+		cfg.SharedPoolCpuClass = name
 	default:
 		cfg.ColocatePods = true
 	}
@@ -4854,7 +4868,7 @@ func TestReconfigureClaimCPUClass(t *testing.T) {
 			a := allocateClaimWithClass(t, p, "a", "powersave", draTestResult(0, "2"))
 			out.Reset()
 
-			err := p.Reconfigure(draTestChangeClass(p.cfg, how))
+			err := p.Reconfigure(draTestChangeClass(p.cfg, "powersave", how))
 			if how == "kept" {
 				if err != nil {
 					t.Fatalf("failed to reconfigure policy: %v", err)
@@ -4905,7 +4919,7 @@ func TestRestoreClaimCPUClass(t *testing.T) {
 				cfg = draTestConfig("", "cpuset:"+cpuset.New(a.List()[0]).String())
 				draTestAddClasses(cfg, "")
 			case "removed", "HP":
-				_, err = draRestart(t, dir, sys, draTestChangeClass(cfg, how))
+				_, err = draRestart(t, dir, sys, draTestChangeClass(cfg, "powersave", how))
 				if err == nil || !strings.Contains(err.Error(), "DRA claim a cannot keep its CPU class") {
 					t.Fatalf("got error %v, expected one naming claim a", err)
 				}
@@ -6953,51 +6967,104 @@ func TestMoveHPClaimBackRoom(t *testing.T) {
 }
 
 // Test that a reconfiguration sets the HP class again on an HP claim's CPUs.
-// The new configuration keeps the HP class.
-func TestReconfigureKeepsHPClaim(t *testing.T) {
-	p, _ := draTestHPPolicy(t, 3, 3)
-	result := draTestDeviceResult("cpudevnuma000hp", "2")
-	a := allocateClaim(t, p, "a", result)
+// It fails when it renames or removes the claim's class. It also fails when
+// the class loses pctPriority high or gets turbo priority, or when no class
+// with pctPriority low is left. It fails when the class becomes
+// sharedPoolCPUClass. It fails as well when the host has no SST. The old
+// configuration then stays. The claim's CPUs stay on the HP CLOS. On a host
+// without SST, the old configuration cannot be initialized again. So only the
+// allocations stay.
+func TestReconfigureHPClaim(t *testing.T) {
+	for _, how := range []string{"kept", "renamed", "removed", "not high", "turbo priority", "LP removed", "shared pool", "no SST"} {
+		t.Run(how, func(t *testing.T) {
+			p, _ := draTestHPPolicy(t, 3, 3)
+			result := draTestDeviceResult("cpudevnuma000hp", "2")
+			a := allocateClaim(t, p, "a", result)
 
-	cfg := p.cfg.DeepCopy()
-	cfg.ColocatePods = true
-	if err := p.Reconfigure(cfg); err != nil {
-		t.Fatalf("failed to reconfigure policy: %v", err)
-	}
-	if got := draTestHPClos(t); !got.Equals(a) {
-		t.Errorf("CPUs %s are on the HP CLOS after a reconfiguration, expected the CPUs %s of claim a", got, a)
-	}
-	if got, expected := draTestHPRoom(p), []int{1, 3}; !slices.Equal(got, expected) {
-		t.Errorf("HP room left %v after a reconfiguration, expected %v", got, expected)
-	}
-	// The claim kept its class. So preparing it again succeeds.
-	if again := allocateClaim(t, p, "a", result); !again.Equals(a) {
-		t.Errorf("claim a has CPUs %s after a reconfiguration, expected %s", again, a)
+			switch how {
+			case "kept":
+				if err := p.Reconfigure(p.cfg.DeepCopy()); err != nil {
+					t.Fatalf("failed to reconfigure policy: %v", err)
+				}
+			case "no SST":
+				sst := os.Getenv("OVERRIDE_SST")
+				t.Setenv("OVERRIDE_SST", `{"supported": false}`)
+				err := p.Reconfigure(p.cfg.DeepCopy())
+				if err == nil || !strings.Contains(err.Error(), "DRA claim a cannot keep its HP device") {
+					t.Fatalf("got error %v, expected one naming claim a", err)
+				}
+				t.Setenv("OVERRIDE_SST", sst)
+			default:
+				err := p.Reconfigure(draTestChangeClass(p.cfg, draTestHPClass, how))
+				if err == nil || !strings.Contains(err.Error(), "DRA claim a cannot keep its CPU class") {
+					t.Fatalf("got error %v, expected one naming claim a", err)
+				}
+			}
+			if p.hpClass != draTestHPClass {
+				t.Errorf("HP class %q after the reconfiguration, expected %q", p.hpClass, draTestHPClass)
+			}
+			if got := draTestHPClos(t); how != "no SST" && !got.Equals(a) {
+				t.Errorf("CPUs %s are on the HP CLOS after the reconfiguration, expected the CPUs %s of claim a", got, a)
+			}
+			if got, expected := draTestHPRoom(p), []int{1, 3}; !slices.Equal(got, expected) {
+				t.Errorf("HP room left %v after the reconfiguration, expected %v", got, expected)
+			}
+			// The claim kept its class. So preparing it again succeeds.
+			if again := allocateClaim(t, p, "a", result); !again.Equals(a) {
+				t.Errorf("claim a has CPUs %s after the reconfiguration, expected %s", again, a)
+			}
+		})
 	}
 }
 
-// Test that a restart sets the HP class again on a saved HP claim's CPUs.
+// Test that a restart sets the HP class again on a saved HP claim's CPUs. A
+// restart fails when its configuration renames or removes the claim's class.
+// It also fails when the class loses pctPriority high or gets turbo priority,
+// or when no class with pctPriority low is left. It fails when the class
+// becomes sharedPoolCPUClass. It fails as well when the host has no SST. The
+// saved claim stays. A restart with the old
+// configuration on a host with SST restores it on the HP CLOS.
 func TestRestoreHPClaim(t *testing.T) {
-	sys, cfg := draTestHPSystem(t, 3, 3)
-	dir := t.TempDir()
-	p, err := draRestart(t, dir, sys, cfg)
-	if err != nil {
-		t.Fatalf("failed to set up policy: %v", err)
-	}
-	a := allocateClaim(t, p, "a", draTestDeviceResult("cpudevnuma000hp", "2"))
+	for _, how := range []string{"kept", "renamed", "removed", "not high", "turbo priority", "LP removed", "shared pool", "no SST"} {
+		t.Run(how, func(t *testing.T) {
+			sys, cfg := draTestHPSystem(t, 3, 3)
+			dir := t.TempDir()
+			p, err := draRestart(t, dir, sys, cfg)
+			if err != nil {
+				t.Fatalf("failed to set up policy: %v", err)
+			}
+			a := allocateClaim(t, p, "a", draTestDeviceResult("cpudevnuma000hp", "2"))
 
-	p, err = draRestart(t, dir, sys, cfg)
-	if err != nil {
-		t.Fatalf("failed to restart policy: %v", err)
-	}
-	if got := p.allocations.claims["a"].ExclusiveCPUs(); !got.Equals(a) {
-		t.Errorf("claim a has CPUs %s after a restart, expected %s", got, a)
-	}
-	if got := draTestHPClos(t); !got.Equals(a) {
-		t.Errorf("CPUs %s are on the HP CLOS after a restart, expected the CPUs %s of claim a", got, a)
-	}
-	if got, expected := draTestHPRoom(p), []int{1, 3}; !slices.Equal(got, expected) {
-		t.Errorf("HP room left %v after a restart, expected %v", got, expected)
+			switch how {
+			case "kept":
+			case "no SST":
+				sst := os.Getenv("OVERRIDE_SST")
+				t.Setenv("OVERRIDE_SST", `{"supported": false}`)
+				_, err = draRestart(t, dir, sys, cfg)
+				if err == nil || !strings.Contains(err.Error(), "DRA claim a cannot keep its HP device") {
+					t.Fatalf("got error %v, expected one naming claim a", err)
+				}
+				t.Setenv("OVERRIDE_SST", sst)
+			default:
+				_, err = draRestart(t, dir, sys, draTestChangeClass(cfg, draTestHPClass, how))
+				if err == nil || !strings.Contains(err.Error(), "DRA claim a cannot keep its CPU class") {
+					t.Fatalf("got error %v, expected one naming claim a", err)
+				}
+			}
+			p, err = draRestart(t, dir, sys, cfg)
+			if err != nil {
+				t.Fatalf("failed to restart policy: %v", err)
+			}
+			if got := p.allocations.claims["a"].ExclusiveCPUs(); !got.Equals(a) {
+				t.Errorf("claim a has CPUs %s after a restart, expected %s", got, a)
+			}
+			if got := draTestHPClos(t); !got.Equals(a) {
+				t.Errorf("CPUs %s are on the HP CLOS after a restart, expected the CPUs %s of claim a", got, a)
+			}
+			if got, expected := draTestHPRoom(p), []int{1, 3}; !slices.Equal(got, expected) {
+				t.Errorf("HP room left %v after a restart, expected %v", got, expected)
+			}
+		})
 	}
 }
 
