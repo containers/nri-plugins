@@ -1432,10 +1432,11 @@ The topology-aware policy can allocate CPUs and memory to Kubernetes
 chart), the plugin registers the DRA driver `topology-aware.nri.io`, and the
 chart adds a `DeviceClass` of the same name. The chart also adds a `DeviceClass`
 for each CPU class that a claim may use. See
-[CPU Class of a Claim](#cpu-class-of-a-claim). A pod uses a `ResourceClaim` to
-claim CPUs or memory on a NUMA node, a socket or the machine. The scheduler
-picks a node with enough capacity. The policy runs the containers of the pod
-on the claimed CPUs and memory nodes.
+[CPU Class of a Claim](#cpu-class-of-a-claim). Another `DeviceClass`,
+`hp.topology-aware.nri.io`, selects [HP devices](#hp-devices). A pod uses a
+`ResourceClaim` to claim CPUs or memory on a NUMA node, a socket or the
+machine. The scheduler picks a node with enough capacity. The policy runs the
+containers of the pod on the claimed CPUs and memory nodes.
 
 ### Requirements
 
@@ -1651,13 +1652,53 @@ HP devices too. The policy counts the HP devices for every configuration with
 a class that has `pctPriority` `high`. It counts them even when PCT does not
 run in managed mode.
 
+The chart adds the `DeviceClass` `hp.topology-aware.nri.io`. It selects the
+devices with `pctPriority` set to `high`. This claim takes two HP CPUs:
+
+```yaml
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: hp-cpus
+spec:
+  spec:
+    devices:
+      requests:
+      - name: cpus
+        exactly:
+          deviceClassName: hp.topology-aware.nri.io
+          capacity:
+            requests:
+              cpu: "2"
+```
+
+The `DeviceClass` `topology-aware.nri.io` leaves out HP devices, so an
+ordinary claim through it never gets the HP class. The chart's device classes
+for CPU classes do not match HP devices either, because an HP device lists
+only the HP class in `cpuClasses`. Your own `DeviceClass` for the driver needs
+the same check. Without it, an ordinary claim can get an HP device. The claim
+then gets the HP class. This `DeviceClass` has the check:
+
+```yaml
+apiVersion: resource.k8s.io/v1
+kind: DeviceClass
+metadata:
+  name: my-cpus
+spec:
+  selectors:
+    - cel:
+        expression: >-
+          device.driver == "topology-aware.nri.io" &&
+          !("pctPriority" in device.attributes["topology-aware.nri.io"])
+```
+
 ### Selecting Devices
 
 The `topology-aware.nri.io` device class matches the CPU and memory devices
-of every level. The capacity a request names picks the kind of device. The
-scheduler skips a device without that capacity. So a request for
-`cpu: "2"` never gets a memory device. A request for `memory: 4Gi`
-never gets a CPU device.
+of every level, except [HP devices](#hp-devices). A request asks for CPUs or
+memory. The scheduler skips the devices that do not offer what the request
+asks for. So a request for `cpu: "2"` never gets a memory device. A
+request for `memory: 4Gi` never gets a CPU device.
 
 A selector which reads an attribute that a device does not
 have fails the allocation of the claim on the node, instead of skipping the
@@ -1936,7 +1977,9 @@ CPU devices that list the class in their `cpuClasses` attribute. Its config sets
 `cpuClass` to the class. With DRA enabled, the chart fails to render when
 such a class name does not give a valid `DeviceClass` name. A valid name has
 only lowercase letters, digits, `-` and `.`, and starts and ends with a letter
-or a digit.
+or a digit. The chart also fails when a class that a claim may use is named
+`hp`, because its `DeviceClass` name would clash with
+`hp.topology-aware.nri.io`. That `DeviceClass` is for [HP devices](#hp-devices).
 
 This claim takes two CPUs and runs them with the `powersave` class:
 
