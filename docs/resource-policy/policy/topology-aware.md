@@ -2058,6 +2058,16 @@ has more punits to move to. At a reconfiguration, the HP CPUs of containers
 also take room. A reconfiguration with a claim that does not fit fails. The
 old configuration then stays.
 
+An HP claim holds the HP class. A reconfiguration fails if it renames or
+removes that class. It also fails if the class loses `pctPriority: high` or
+gets a setting that HP devices do not allow. It fails if no class with
+`pctPriority: low` is left. It fails as well if the class becomes
+`sharedPoolCPUClass`. The old configuration then stays. A restart
+with such a configuration fails too. A restart or a reconfiguration also
+fails if PCT no longer runs in managed mode, for example on a host without
+SST. The configuration status names the claim. The saved claims stay. Undo
+the change to start the plugin again.
+
 Preparing an HP claim fails in these cases. The pod events say why.
 
 - The config sets `cpuClass` for a request on an HP device. The HP device
