@@ -19,9 +19,10 @@ subjects:
   namespace: {{ .Release.Namespace }}
 {{- else }}
 # Non-PCT: the pod is not privileged but still mounts host paths (/sys,
-# /var/run/nri, pod-resources). A dedicated least-privilege SCC admits exactly
-# that: hostPath volumes, but no privilege, no privilege escalation, all caps
-# dropped, and no host namespaces.
+# /var/run/nri, pod-resources) and uses the host PID namespace. A dedicated
+# least-privilege SCC admits exactly that: hostPath volumes and the host PID
+# namespace, but no privilege, no privilege escalation, all caps dropped, and
+# no other host namespaces.
 apiVersion: security.openshift.io/v1
 kind: SecurityContextConstraints
 metadata:
@@ -33,7 +34,7 @@ allowPrivilegeEscalation: false
 allowHostDirVolumePlugin: true
 allowHostNetwork: false
 allowHostPorts: false
-allowHostPID: false
+allowHostPID: true
 allowHostIPC: false
 readOnlyRootFilesystem: false
 requiredDropCapabilities:
