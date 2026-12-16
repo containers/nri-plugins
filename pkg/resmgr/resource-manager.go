@@ -83,6 +83,7 @@ func NewResourceManager(backend policy.Backend, agt *agent.Agent) (ResourceManag
 		topology.SetSysRoot(opt.HostRoot)
 		irq.SetProcRoot(opt.HostRoot)
 	}
+	pidfile.SetPath(opt.PidFile)
 
 	m := &resmgr{
 		agent: agt,
