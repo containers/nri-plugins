@@ -22,6 +22,7 @@ spec:
         {{ $name }}: "{{ $value }}"
       {{- end }}
     spec:
+      hostPID: true
     {{- with .Values.tolerations }}
       tolerations:
         {{- toYaml . | nindent 8 }}
