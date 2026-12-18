@@ -1468,7 +1468,7 @@ with one socket has a socket device with the same CPUs as its machine device,
 and a socket with one NUMA node has a NUMA device with the same CPUs as its
 socket device. So a claim written for one level works on every machine.
 
-The capacity `dra.cpu/cpu` of a device is the number of its CPUs which claims
+The capacity `cpu` of a device is the number of its CPUs which claims
 hold or can get: the CPUs of the group, minus the reserved CPUs, minus the
 CPUs containers hold exclusively, minus the whole CPUs the shared containers
 need. The capacity of a device also leaves out the CPUs of claims on devices
@@ -1485,10 +1485,10 @@ already allocated keep their CPUs. The devices have these attributes:
 | Attribute | Type | Value |
 |---|---|---|
 | `level` | string | `machine`, `socket` or `numanode` |
-| `dra.cpu/socketID` | int | the ID of the socket, on NUMA and socket devices |
+| `socketID` | int | the ID of the socket, on NUMA and socket devices |
 | `resource.kubernetes.io/numaNode` | int | the ID of the NUMA node, on NUMA devices |
-| `dra.cpu/smtEnabled` | bool | whether the CPUs have hyperthreading enabled |
-| `dra.cpu/numCPUs` | int | the number of CPUs of the device, without the reserved CPUs |
+| `smtEnabled` | bool | whether the CPUs have hyperthreading enabled |
+| `numCPUs` | int | the number of CPUs of the device, without the reserved CPUs |
 | `resource.kubernetes.io/pcieRoot` | list of strings | the PCIe roots of the sockets of the CPUs, with `DRAListTypeAttributes` only |
 
 Which IDs a device has depends only on its level, so a selector works the
@@ -1537,7 +1537,7 @@ these attributes:
 |---|---|---|
 | `level` | string | `machine`, `socket` or `numanode` |
 | `memoryType` | string | `DRAM`, `PMEM` or `HBM` |
-| `dra.cpu/socketID` | int | the ID of the socket, on NUMA and socket devices |
+| `socketID` | int | the ID of the socket, on NUMA and socket devices |
 | `resource.kubernetes.io/numaNode` | int | the ID of the NUMA node, on NUMA devices |
 | `resource.kubernetes.io/pcieRoot` | list of strings | the PCIe roots of the device's sockets, with `DRAListTypeAttributes` only |
 
@@ -1546,22 +1546,24 @@ Its memory device has the `socketID` of that socket. Some nodes without
 CPUs are equally close to nodes in two sockets. Such a node is in no
 socket. Its memory device has no `socketID`. The policy logs such a node.
 
-The names `level`, `memoryType` and `memory` have no domain. These attributes
-and this capacity are in the driver domain, `topology-aware.nri.io`. A
-selector reads them as `device.attributes["topology-aware.nri.io"].level`
-and `device.capacity["topology-aware.nri.io"].memory`. A constraint names
-the attribute `topology-aware.nri.io/level`. A claim names the capacity
-`memory`. Version v0.15.1 of the plugin published `level` as
-`dra.cpu/level`. Claims written for that version need the new name.
+The names `level`, `socketID`, `smtEnabled`, `numCPUs`, `memoryType`, `cpu`
+and `memory` have no domain. These attributes and capacities are in the
+driver domain, `topology-aware.nri.io`. A selector reads them as
+`device.attributes["topology-aware.nri.io"].level` and
+`device.capacity["topology-aware.nri.io"].memory`. A constraint names the
+attribute `topology-aware.nri.io/level`. A claim names the capacity `memory`.
+Version v0.15 of the plugin published `level`, `socketID`, `smtEnabled`,
+`numCPUs` and `cpu` in the domain `dra.cpu`. Claims written for that version
+need the new names.
 
-A request names its amount: `dra.cpu/cpu` for CPUs, `memory` for memory. A
+A request names its amount: `cpu` for CPUs, `memory` for memory. A
 request on a CPU device consumes a number of whole CPUs. A request on a
 memory device consumes a number of whole mebibytes, at least 1Mi. A request
 without an amount matches both kinds of devices. The scheduler then takes the
 first device that fits. On a CPU device such a request gets one CPU, not the
 whole device. On a memory device it gets 1Mi. Version v0.15 of the plugin
 published CPU devices only. There, a request without an amount always got
-one CPU. Claims written for that version need a `dra.cpu/cpu` amount now.
+one CPU. Claims written for that version need a `cpu` amount now.
 
 The policy picks the CPUs by topology: two CPUs are the two threads of one
 core when possible. A request gets CPUs of the smallest group inside its
@@ -1581,7 +1583,7 @@ Their memory stays on the nodes it was on.
 The `topology-aware.nri.io` device class matches the CPU and memory devices
 of every level. The capacity a request names picks the kind of device. The
 scheduler skips a device without that capacity. So a request for
-`dra.cpu/cpu: "2"` never gets a memory device. A request for `memory: 4Gi`
+`cpu: "2"` never gets a memory device. A request for `memory: 4Gi`
 never gets a CPU device.
 
 A selector which reads an attribute that a device does not
@@ -1593,7 +1595,7 @@ Claims written for earlier versions of the plugin, which had NUMA devices
 only, select `numaNode` without this check, and need it now. The machine
 devices have no `socketID`. The memory device of a NUMA node in no socket has
 none either. So a selector on `socketID` first checks that the device has it:
-`"socketID" in device.attributes["dra.cpu"] && device.attributes["dra.cpu"].socketID == 0`
+`"socketID" in device.attributes["topology-aware.nri.io"] && device.attributes["topology-aware.nri.io"].socketID == 0`
 matches every CPU and memory device inside socket 0. The scheduler picks one
 of them that has the capacity the request names. CPU devices have no
 `memoryType`. A selector on `memoryType` first checks that the device has it:
@@ -1624,15 +1626,15 @@ spec:
                 device.attributes["resource.kubernetes.io"].numaNode == 1
           capacity:
             requests:
-              dra.cpu/cpu: "3"
+              cpu: "3"
 ```
 
 A request on a NUMA device gets CPUs of that node, and a request on a socket
 device gets CPUs of that socket. A claim which needs more CPUs than one device
-offers uses one request per device. The constraints of a claim work as for any DRA
-device, for instance `matchAttribute: dra.cpu/socketID` keeps the requests of
-a claim in one socket. This claim asks for 20 CPUs of socket 0, which can be
-more than one NUMA node has:
+offers uses one request per device. Claim constraints work as for any DRA
+device. For instance, `matchAttribute: topology-aware.nri.io/socketID`
+keeps the requests of a claim in one socket. This claim asks for 20 CPUs of
+socket 0, which can be more than one NUMA node has:
 
 ```yaml
 apiVersion: resource.k8s.io/v1
@@ -1650,10 +1652,10 @@ spec:
           - cel:
               expression: >-
                 device.attributes["topology-aware.nri.io"].level == "socket" &&
-                device.attributes["dra.cpu"].socketID == 0
+                device.attributes["topology-aware.nri.io"].socketID == 0
           capacity:
             requests:
-              dra.cpu/cpu: "20"
+              cpu: "20"
 ```
 
 The policy allocates the CPUs of a claim when the kubelet prepares it, from
@@ -1682,7 +1684,7 @@ spec:
           deviceClassName: topology-aware.nri.io
           capacity:
             requests:
-              dra.cpu/cpu: "4"
+              cpu: "4"
       - name: memory
         exactly:
           deviceClassName: topology-aware.nri.io
@@ -1695,7 +1697,7 @@ spec:
             requests:
               memory: 8Gi
       constraints:
-      - matchAttribute: dra.cpu/socketID
+      - matchAttribute: topology-aware.nri.io/socketID
 ```
 
 The machine devices have no `socketID`. So the constraint keeps both requests
@@ -1764,7 +1766,7 @@ spec:
                 device.attributes["resource.kubernetes.io"].numaNode == 0
           capacity:
             requests:
-              dra.cpu/cpu: "1"
+              cpu: "1"
       - name: second
         exactly:
           deviceClassName: topology-aware.nri.io
@@ -1775,7 +1777,7 @@ spec:
                 device.attributes["resource.kubernetes.io"].numaNode == 1
           capacity:
             requests:
-              dra.cpu/cpu: "1"
+              cpu: "1"
       config:
       - opaque:
           driver: topology-aware.nri.io
