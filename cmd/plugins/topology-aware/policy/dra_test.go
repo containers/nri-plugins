@@ -4244,6 +4244,11 @@ func TestClaimMemoryPolicies(t *testing.T) {
 			nil,
 		},
 		{
+			"another subrequest with nodes not on the host",
+			[]resourceapi.DeviceAllocationConfiguration{draTestMemoryPolicy(own, "bind", "63", "b/large")},
+			nil,
+		},
+		{
 			"CPU class of another request",
 			[]resourceapi.DeviceAllocationConfiguration{
 				draTestCPUClass(own, "powersave", "c"),
