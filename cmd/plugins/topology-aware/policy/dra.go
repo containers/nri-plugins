@@ -91,20 +91,20 @@ const (
 	// draMemNUMADeviceFormat names a memory device after its NUMA node.
 	draMemNUMADeviceFormat = "memdevnuma%03d"
 	// draCapacityCPU is the number of CPUs a claim consumes of a device.
-	draCapacityCPU resourceapi.QualifiedName = "dra.cpu/cpu"
+	draCapacityCPU resourceapi.QualifiedName = "cpu"
 	// draCapacityMemory is the memory a claim consumes of a device, in bytes.
 	draCapacityMemory resourceapi.QualifiedName = "memory"
 	// draAttrMemoryType is the memory type of a device.
 	draAttrMemoryType resourceapi.QualifiedName = "memoryType"
 	// draAttrSocketID is the socket the CPUs of a device belong to.
-	draAttrSocketID resourceapi.QualifiedName = "dra.cpu/socketID"
+	draAttrSocketID resourceapi.QualifiedName = "socketID"
 	// draAttrSMTEnabled tells whether the CPUs have SMT enabled.
-	draAttrSMTEnabled resourceapi.QualifiedName = "dra.cpu/smtEnabled"
+	draAttrSMTEnabled resourceapi.QualifiedName = "smtEnabled"
 	// draAttrLevel is the level of the topology a device publishes. The
 	// name has no domain. It is in the domain of our driver.
 	draAttrLevel resourceapi.QualifiedName = "level"
 	// draAttrNumCPUs is the number of CPUs of a device, used or not.
-	draAttrNumCPUs resourceapi.QualifiedName = "dra.cpu/numCPUs"
+	draAttrNumCPUs resourceapi.QualifiedName = "numCPUs"
 	// The levels of our devices.
 	draLevelMachine  = "machine"
 	draLevelSocket   = "socket"
