@@ -44,7 +44,7 @@ std_chart=deployment/helm/dra-driver-cpu
 # that git tag.
 std_dated='^v[0-9]{8}-[0-9a-f]{7}$'
 # The driver name and the helm release of the reference driver.
-std_driver=dra.cpu
+std_driver=cpu.kubernetes.io
 std_release=test-reference
 # The reference driver chart directory on the VM.
 std_vm_chart=test-reference-chart
