@@ -74,6 +74,7 @@ type policy struct {
 	cpuAllocator cpuallocator.CPUAllocator // CPU allocator used by the policy
 	memAllocator *libmem.Allocator         // memory allocator user by the policy
 	cpuClasses   *cpuclass.Handler         // CPU class handler (cpufreq, SST/PCT, etc.)
+	hpClass      string                    // CPU class of the HP DRA devices, or "" for none
 	metrics      *TopologyAwareMetrics     // metrics provided by this policy
 	irqCnt       int                       // last applied [allocations.]irqCnt
 }
@@ -603,6 +604,7 @@ func (p *policy) initialize() error {
 	p.depth = 0
 	p.allocations = p.newAllocations()
 	p.cpuClasses = nil
+	p.hpClass = ""
 
 	if err := p.checkConstraints(); err != nil {
 		return err
@@ -635,6 +637,7 @@ func (p *policy) initialize() error {
 
 		p.resetCpuClass("initialize", p.allowed)
 		p.setReservedPoolCpuClass()
+		p.hpClass = p.draHPClass()
 
 		owner := p.options.Owner
 		if owner.DRAEnabled() && !owner.DRAListAttributesSupported() && len(draCPUClasses()) > 0 {

@@ -86,7 +86,9 @@ func newDRACluster(driver string) *draCluster {
 // when DRA is enabled: one named after the driver, selecting the devices of
 // it. The e2e tests created a class of their own until the chart shipped it,
 // so a log recorded since then has no DeviceClass for the replay to create,
-// and a claim of it names this one.
+// and a claim of it names this one. The pctPriority check leaves out the
+// topology-aware HP devices. Other drivers publish no pctPriority, so the
+// check matches all of their devices.
 //
 // TestDRADefaultClassIsTheChartsOwn compares it with the chart.
 func defaultDeviceClass(driver string) *resourceapi.DeviceClass {
@@ -95,7 +97,8 @@ func defaultDeviceClass(driver string) *resourceapi.DeviceClass {
 		Spec: resourceapi.DeviceClassSpec{
 			Selectors: []resourceapi.DeviceSelector{{
 				CEL: &resourceapi.CELDeviceSelector{
-					Expression: `device.driver == "` + driver + `"`,
+					Expression: `device.driver == "` + driver + `" && ` +
+						`!("pctPriority" in device.attributes["` + driver + `"])`,
 				},
 			}},
 		},

@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	resourceapi "k8s.io/api/resource/v1"
 
@@ -45,6 +46,21 @@ func claimMayUseClass(cc *cfgapi.CPUClass) bool {
 		len(cc.Name) <= resourceapi.DeviceAttributeMaxValueLength
 }
 
+// draHPClass returns the class with pctPriority high, or "" if PCT does not
+// run in managed mode. We publish HP DRA devices only with this class. The
+// configuration has at most one such class.
+func (p *policy) draHPClass() string {
+	if len(p.cpuClasses.PctHpRoom()) == 0 {
+		return ""
+	}
+	for _, cc := range opt.CPUClasses {
+		if cc.PctPriority == "high" {
+			return cc.Name
+		}
+	}
+	return ""
+}
+
 // checkClaimClass returns an error if a DRA claim may not use the CPU class
 // in the configuration in opt.
 func (p *policy) checkClaimClass(name string) error {
@@ -63,17 +79,34 @@ func (p *policy) checkClaimClass(name string) error {
 }
 
 // checkHeldClasses returns an error if a DRA claim holds a CPU class that a
-// claim may not use in the configuration in opt.
+// claim may not use in the configuration in opt. A result on an HP device may
+// hold only the HP class.
 func (p *policy) checkHeldClasses(claims map[string]*claim) error {
 	for _, uid := range slices.Sorted(maps.Keys(claims)) {
-		for _, class := range claims[uid].classes {
+		c := claims[uid]
+		for i, class := range c.classes {
 			if class == "" {
 				continue
 			}
-			if err := p.checkClaimClass(class); err != nil {
+			check := p.checkClaimClass
+			if i < len(c.devices) && strings.HasSuffix(c.devices[i], draHPSuffix) {
+				check = checkHPClass
+			}
+			if err := check(class); err != nil {
 				return policyError("DRA claim %s holds a CPU class: %w", uid, err)
 			}
 		}
+	}
+	return nil
+}
+
+// checkHPClass returns an error unless the CPU class has pctPriority high in
+// the configuration in opt.
+func checkHPClass(name string) error {
+	if !slices.ContainsFunc(opt.CPUClasses, func(cc *cfgapi.CPUClass) bool {
+		return cc.Name == name && cc.PctPriority == "high"
+	}) {
+		return fmt.Errorf("CPU class %q is not the HP class", name)
 	}
 	return nil
 }

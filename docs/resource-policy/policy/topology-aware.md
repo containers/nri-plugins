@@ -1432,10 +1432,11 @@ The topology-aware policy can allocate CPUs and memory to Kubernetes
 chart), the plugin registers the DRA driver `topology-aware.nri.io`, and the
 chart adds a `DeviceClass` of the same name. The chart also adds a `DeviceClass`
 for each CPU class that a claim may use. See
-[CPU Class of a Claim](#cpu-class-of-a-claim). A pod uses a `ResourceClaim` to
-claim CPUs or memory on a NUMA node, a socket or the machine. The scheduler
-picks a node with enough capacity. The policy runs the containers of the pod
-on the claimed CPUs and memory nodes.
+[CPU Class of a Claim](#cpu-class-of-a-claim). Another `DeviceClass`,
+`hp.topology-aware.nri.io`, selects [HP devices](#hp-devices). A pod uses a
+`ResourceClaim` to claim CPUs or memory on a NUMA node, a socket or the
+machine. The scheduler picks a node with enough capacity. The policy runs the
+containers of the pod on the claimed CPUs and memory nodes.
 
 ### Requirements
 
@@ -1495,6 +1496,7 @@ already allocated keep their CPUs. The devices have these attributes:
 | `numCPUs` | int | the number of CPUs of the device, without the reserved CPUs |
 | `resource.kubernetes.io/pcieRoot` | list of strings | the PCIe roots of the sockets of the CPUs, with `DRAListTypeAttributes` only |
 | `cpuClasses` | list of strings | the CPU classes a claim may use, with `DRAListTypeAttributes` only |
+| `pctPriority` | string | `high`, on [HP devices](#hp-devices) only |
 
 The `cpuClasses` attribute lists the sorted names of the
 [CPU classes](#cpu-class-definitions) a claim may use. A claim may not use a
@@ -1595,13 +1597,80 @@ CPUs, they move out of its device first. The containers of a claim move with
 it, and find the new CPUs in the `CLAIMED_CPUS` variable described below.
 Their memory stays on the nodes it was on.
 
+### HP Devices
+
+When [PCT](#priority-core-turbo-pct) runs in managed mode and a CPU class has
+`pctPriority: high`, the policy publishes an HP device next to each CPU
+device. The name of an HP device is the name of its CPU device with `hp`
+added: `cpudevnuma000hp`, `cpudevsocket000hp`, `cpudevmachinehp` and so on.
+An HP device has the same CPUs as its CPU device. The policy publishes no HP
+devices in assoc-only mode, where the classes set `sstClosID`.
+
+PCT keeps the top turbo frequency only for a limited number of HP CPUs in
+each punit. A punit is a package or a die. The HP room left in a punit is its
+guaranteed number of HP CPUs minus its CPUs in the HP class. So containers in
+the HP class lower the room. The capacity `cpu` of an HP device adds
+up, over the punits it has CPUs in, the free CPUs of the device in the punit,
+but at most the room left there. The policy counts the free CPUs as for the
+CPU device. For instance, when a punit has two NUMA nodes, the HP devices of
+both nodes and the HP device of their socket each show the whole room of the
+punit. The policy leaves out an HP device with no capacity, for instance on a
+punit without HP CPUs.
+
+An HP device has the attributes of its CPU device. It also has the attribute
+`pctPriority` with the value `high`. The name has no domain, so the attribute
+is in the driver domain, `topology-aware.nri.io`. With
+`DRAListTypeAttributes`, the `cpuClasses` attribute of an HP device lists
+only the HP class. CPU devices have no `pctPriority`. A claim on an HP device
+gets the HP class, as [HP Claims](#hp-claims) describes.
+
+The chart adds the `DeviceClass` `hp.topology-aware.nri.io`. It selects the
+devices with `pctPriority` set to `high`. This claim takes two HP CPUs:
+
+```yaml
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: hp-cpus
+spec:
+  spec:
+    devices:
+      requests:
+      - name: cpus
+        exactly:
+          deviceClassName: hp.topology-aware.nri.io
+          capacity:
+            requests:
+              cpu: "2"
+```
+
+The `DeviceClass` `topology-aware.nri.io` leaves out HP devices, so an
+ordinary claim through it never gets the HP class. The chart's device classes
+for CPU classes do not match HP devices either, because an HP device lists
+only the HP class in `cpuClasses`. Your own `DeviceClass` for the driver needs
+the same check. Without it, an ordinary claim can get an HP device. The claim
+then gets the HP class. This `DeviceClass` has the check:
+
+```yaml
+apiVersion: resource.k8s.io/v1
+kind: DeviceClass
+metadata:
+  name: my-cpus
+spec:
+  selectors:
+    - cel:
+        expression: >-
+          device.driver == "topology-aware.nri.io" &&
+          !("pctPriority" in device.attributes["topology-aware.nri.io"])
+```
+
 ### Selecting Devices
 
 The `topology-aware.nri.io` device class matches the CPU and memory devices
-of every level. The capacity a request names picks the kind of device. The
-scheduler skips a device without that capacity. So a request for
-`cpu: "2"` never gets a memory device. A request for `memory: 4Gi`
-never gets a CPU device.
+of every level, except [HP devices](#hp-devices). A request asks for CPUs or
+memory. The scheduler skips the devices that do not offer what the request
+asks for. So a request for `cpu: "2"` never gets a memory device. A
+request for `memory: 4Gi` never gets a CPU device.
 
 A selector which reads an attribute that a device does not
 have fails the allocation of the claim on the node, instead of skipping the
@@ -1880,7 +1949,9 @@ fit in a `DeviceClass` name. The error names the class. A class name may have
 only lowercase letters, digits, `-` and `.`. It must start and end with a
 letter or a digit. With DRA enabled, every class that a claim may use needs
 such a name, even a class that no claim uses. Rename the class to install the
-chart.
+chart. The chart also fails when a class that a claim may use is named `hp`,
+because its `DeviceClass` name would clash with `hp.topology-aware.nri.io`.
+That `DeviceClass` is for [HP devices](#hp-devices).
 
 This claim takes two CPUs and runs them with the `powersave` class:
 
@@ -1964,6 +2035,40 @@ an earlier one. The claim's own config comes after the config of its device clas
 this rule. A device class can select devices by their `cpuClasses` and set the
 class in its config. The scheduler picks the devices for that class. So the
 claim's own config must not change it.
+
+### HP Claims
+
+A claim on an [HP device](#hp-devices) gets the HP class on its CPUs. The HP
+class is the class with `pctPriority: high`. The claim needs no `cpuClass`
+for it. When the kubelet prepares the claim, the policy associates its CPUs
+to the HP CLOS. When the claim is released, its CPUs get the
+`sharedPoolCPUClass`. Their punits then get the HP room back.
+
+The policy takes the CPUs of an HP claim only from punits with HP room left.
+From each punit, it takes at most the room left there. So a claim on
+`cpudevmachinehp` can get CPUs of two sockets when no socket has room for all
+of them. Of the CPUs within the room, the policy prefers those that PCT
+suggests for the HP class. A `cpuPriority` in the claim config is a
+preference inside these limits.
+
+Like any other claim, an HP claim can move to other CPUs of its device. Its
+new CPUs get the HP class. They also stay within the HP room. So an HP claim
+moves to another punit only as many CPUs as that punit has room for.
+
+An HP claim holds the HP class. A reconfiguration fails if it renames or
+removes that class. It also fails if the class loses `pctPriority: high`. The
+old configuration then stays. A restart with such a configuration fails too.
+The configuration status names the claim. The saved claims stay. Revert the
+configuration to start the plugin again.
+
+Preparing an HP claim fails in these cases. The pod events say why.
+
+- The config sets `cpuClass` for a request on an HP device. The HP device
+  already gives the HP class.
+- The device punits have less HP room left than the request asks for. The
+  scheduler knows only the published capacity. Two claims that it allocates
+  before the policy publishes the devices again can together ask for more
+  than the room.
 
 ### CPU Priority of a Claim
 
