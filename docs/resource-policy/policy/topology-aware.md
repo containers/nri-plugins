@@ -1850,7 +1850,9 @@ memory policy onto the new nodes, but it does not add nodes. A memory policy
 for nodes 0-1 stays on two nodes when the memory nodes grow to 0-3.
 
 A claim with a bad configuration fails to prepare, and the pod events say
-why.
+why. A config may name only subrequests that the scheduler did not pick. It
+then applies to no result, so the policy does not check it. Such a config can
+be for another node, so its nodes or its class may not exist on this one.
 
 Claims keep their CPUs when the plugin restarts. If the plugin restarts with a
 configuration which cannot give a claim its CPUs, for example one which
