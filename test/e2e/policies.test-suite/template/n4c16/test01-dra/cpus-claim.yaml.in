@@ -11,4 +11,4 @@ spec:
           deviceClassName: template.nri.io
           capacity:
             requests:
-              dra.cpu/cpu: '${CPUS}'
+              cpu: '${CPUS}'

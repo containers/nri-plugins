@@ -12,14 +12,17 @@ Allocation (DRA). With DRA enabled (`config.dra.enabled: true` in the Helm
 chart), the policy registers the DRA driver `template.nri.io`, and the chart
 adds a `DeviceClass` of the same name.
 
-The policy publishes the CPUs it is allowed to use as one device, `cpus`,
-with a `dra.cpu/cpu` capacity of their number. Several claims can share the
-device, each consuming a number of whole CPUs, which needs the Kubernetes
-`DRAConsumableCapacity` feature gate. The allowed CPUs are the online CPUs,
-or those in `availableResources.cpu`, which must then be a cpuset, minus
-`reservedResources.cpu` if that is a cpuset. Changing either needs a restart.
-A claim made before the restart keeps its CPUs until it is released, even
-those no longer allowed, and the policy logs a warning about it.
+The policy publishes the CPUs it is allowed to use as one device, `cpus`, with
+a `cpu` capacity of their number. The name `cpu` has no domain. So it is in
+the driver domain, `template.nri.io`. Version v0.15 of the plugin named the
+capacity `dra.cpu/cpu`. Claims written for that version need the new name.
+Several claims can share the device, each consuming a number of whole CPUs,
+which needs the Kubernetes `DRAConsumableCapacity` feature gate. The allowed
+CPUs are the online CPUs, or those in `availableResources.cpu`, which must
+then be a cpuset, minus `reservedResources.cpu` if that is a cpuset. Changing
+either needs a restart. A claim made before the restart keeps its CPUs until
+it is released, even those no longer allowed, and the policy logs a warning
+about it.
 
 A claim asks for a number of CPUs:
 
@@ -37,7 +40,7 @@ spec:
           deviceClassName: template.nri.io
           capacity:
             requests:
-              dra.cpu/cpu: "2"
+              cpu: "2"
 ```
 
 A request without an amount gets one CPU.
