@@ -44,6 +44,10 @@ func (p *policy) saveAllocations() {
 func (p *policy) restoreAllocations(allocations *allocations) error {
 	savedAllocations := allocations.clone()
 	p.allocations = p.newAllocations()
+	// The count goes on from the old one. A count from zero could end up at
+	// the count we last applied. The IRQ affinity would then not be written
+	// again.
+	p.allocations.irqCnt = allocations.irqCnt
 
 	// Claims go first, so that reinstating the grants neither allocates nor
 	// pins shared containers to claimed CPUs.
@@ -145,7 +149,7 @@ func (p *policy) reinstateClaim(uid string, c *claim) error {
 	if _, err := c.GetCPUNode().FreeSupply().Reserve(c.Grant, nil); err != nil {
 		return policyError("failed to reinstate DRA claim %s: %w", uid, err)
 	}
-	p.allocations.claims[uid] = c
+	p.allocations.addClaim(uid, c)
 	// initialize has reset every CPU's class.
 	p.useClaimClasses(uid, c)
 	return nil
@@ -251,6 +255,8 @@ type cachedGrant struct {
 	CPUClasses []string `json:",omitempty"`
 	// CPUPriorities are the claim results' CPU priorities.
 	CPUPriorities []string `json:",omitempty"`
+	// IrqAffinities are the claim results' IRQ affinities.
+	IrqAffinities []*IrqAffinity `json:",omitempty"`
 }
 
 func newCachedGrant(cg Grant) *cachedGrant {
@@ -336,6 +342,7 @@ func (a *allocations) MarshalJSON() ([]byte, error) {
 		ccg.MemoryPolicies = c.mpols
 		ccg.CPUClasses = c.classes
 		ccg.CPUPriorities = c.prios
+		ccg.IrqAffinities = c.irqs
 		cgrants[keyClaimPrefix+uid] = ccg
 	}
 
@@ -370,7 +377,7 @@ func (a *allocations) UnmarshalJSON(data []byte) error {
 			continue
 		}
 		c := &claim{Grant: g, memory: ccg.Memory, mpols: ccg.MemoryPolicies, classes: ccg.CPUClasses,
-			prios: ccg.CPUPriorities}
+			prios: ccg.CPUPriorities, irqs: ccg.IrqAffinities}
 		for _, value := range ccg.Results {
 			cpus, err := cpuset.Parse(value)
 			if err != nil {

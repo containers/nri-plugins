@@ -1958,8 +1958,8 @@ Preparing fails in these cases. The pod events say why.
   memory requests, a config with `cpuClass` must list the CPU requests.
 - Two configs set different classes for one request.
 
-For `memoryPolicy` and `cpuPriority`, a later config overrides an earlier
-one. The claim's own config comes after the config of its device class.
+For `memoryPolicy`, `cpuPriority` and `irqAffinity`, a later config overrides
+an earlier one. The claim's own config comes after the config of its device class.
 `cpuClass` does not follow
 this rule. A device class can select devices by their `cpuClasses` and set the
 class in its config. The scheduler picks the devices for that class. So the
@@ -2026,6 +2026,78 @@ Preparing fails in these cases. The pod events say why.
 - The config sets `cpuPriority` for a request on a memory device. A config
   without a `requests` list applies to every request. So in a claim with
   memory requests, a config with `cpuPriority` must list the CPU requests.
+
+### IRQ Affinity of a Claim
+
+A claim, or its device class, can steer IRQs to or away from the claim's
+CPUs. The `irqAffinity` field of a `TopologyAwareClaimConfig` has the `claim`,
+`mask` and `mode` fields of the `irq-affinity` annotation. They mean what they
+mean in the annotation. [IRQ CPU Affinity Tuning](#irq-cpu-affinity-tuning)
+describes them. The pod can have any QoS class, because claimed CPUs are
+always exclusive.
+
+This claim takes two CPUs of NUMA node 0. The IRQs of `eth0` run on these
+CPUs. No other IRQ runs on them:
+
+```yaml
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: eth0-cpus
+spec:
+  spec:
+    devices:
+      requests:
+      - name: cpus
+        exactly:
+          deviceClassName: topology-aware.nri.io
+          selectors:
+          - cel:
+              expression: >-
+                device.attributes["topology-aware.nri.io"].level == "numanode" &&
+                device.attributes["resource.kubernetes.io"].numaNode == 0
+          capacity:
+            requests:
+              cpu: "2"
+      config:
+      - opaque:
+          driver: topology-aware.nri.io
+          parameters:
+            apiVersion: config.nri/v1alpha1
+            kind: TopologyAwareClaimConfig
+            irqAffinity:
+              claim:
+              - "*eth0*"
+              mask:
+              - "*"
+```
+
+The policy sets the IRQ affinity when the kubelet prepares the claim. It
+applies until the claim is released, also while no container of the claim
+runs. A config with a `requests` list uses only the CPUs of those requests.
+An IRQ that several claims or containers claim gets the CPUs of all of them.
+Masks and modes also work across claims and containers. When a claim moves to
+other CPUs, its IRQs move with it. The policy saves the IRQ affinity with the
+claim. A restart and a reconfiguration set it again. A claim prepared again
+with another IRQ affinity fails.
+
+The `irqAffinity` field of a claim has no `devices` field. The policy does not
+see the devices that other drivers give the claim. List the IRQs of these
+devices in `claim` instead.
+
+The kernel refuses to change the affinity of some IRQs, such as the managed
+IRQs of NVMe drives. The policy then logs the IRQ. The claim still prepares.
+The IRQ keeps its affinity.
+
+Preparing fails in these cases. The pod events say why.
+
+- `irqAffinity` has a `devices` field.
+- `mode` has a value other than `mask-first` or `claim-first`.
+- A pattern in `claim` or `mask` matches an IRQ that `controllableInterrupts`
+  does not let the policy control.
+- The config sets `irqAffinity` for a request on a memory device. A config
+  without a `requests` list applies to every request. So in a claim with
+  memory requests, a config with `irqAffinity` must list the CPU requests.
 
 ### Known Limitations
 
