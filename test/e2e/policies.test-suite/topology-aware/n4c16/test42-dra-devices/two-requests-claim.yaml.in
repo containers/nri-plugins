@@ -14,7 +14,7 @@ spec:
               expression: device.attributes[\"topology-aware.nri.io\"].level == \"numanode\" && device.attributes[\"resource.kubernetes.io\"].numaNode == ${NODE_A}
           capacity:
             requests:
-              dra.cpu/cpu: '${CPUS}'
+              cpu: '${CPUS}'
       - name: second
         exactly:
           deviceClassName: topology-aware.nri.io
@@ -23,4 +23,4 @@ spec:
               expression: device.attributes[\"topology-aware.nri.io\"].level == \"numanode\" && device.attributes[\"resource.kubernetes.io\"].numaNode == ${NODE_B}
           capacity:
             requests:
-              dra.cpu/cpu: '${CPUS}'
+              cpu: '${CPUS}'

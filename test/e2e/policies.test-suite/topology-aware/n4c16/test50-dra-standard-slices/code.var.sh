@@ -27,13 +27,13 @@
 # - std_tag: the image tag to run, "latest" by default
 # - std_max_lag_days: how many days "latest" may lag main, 14 by default
 # - std_allowed: the attributes of the reference devices which our devices
-#   may lack, the legacy NUMA attributes by default
+#   may lack, the legacy NUMA attribute by default
 
 std_repo=${std_repo:-https://github.com/kubernetes-sigs/dra-driver-cpu}
 std_image=${std_image:-us-central1-docker.pkg.dev/k8s-staging-images/dra-driver-cpu/dra-driver-cpu}
 std_tag=${std_tag:-latest}
 std_max_lag_days=${std_max_lag_days:-14}
-std_allowed=${std_allowed-dra.net/numaNode dra.cpu/numaNodeID}
+std_allowed=${std_allowed-dra.net/numaNode}
 
 # The host directory of the tag list, the clone of the reference driver and
 # the saved devices.

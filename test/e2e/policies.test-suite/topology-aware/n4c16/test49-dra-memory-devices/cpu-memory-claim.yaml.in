@@ -11,7 +11,7 @@ spec:
           deviceClassName: topology-aware.nri.io
           capacity:
             requests:
-              dra.cpu/cpu: '${CPUS}'
+              cpu: '${CPUS}'
       - name: memory
         exactly:
           deviceClassName: topology-aware.nri.io
@@ -19,4 +19,4 @@ spec:
             requests:
               memory: ${MEM}
       constraints:
-      - matchAttribute: dra.cpu/socketID
+      - matchAttribute: topology-aware.nri.io/socketID

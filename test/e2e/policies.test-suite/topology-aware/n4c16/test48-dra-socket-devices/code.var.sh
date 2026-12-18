@@ -18,7 +18,7 @@ capacities() {
     #
     # Print NAME=CAPACITY of each of our CPU devices, sorted, on one line.
     dra-devices | jq -r '.[] | select(.name | startswith("cpudev")) |
-                         "\(.name)=\(.capacity["dra.cpu/cpu"].value)"' | sort | tr '\n' ' '
+                         "\(.name)=\(.capacity["cpu"].value)"' | sort | tr '\n' ' '
 }
 
 wait-capacities() {
@@ -113,10 +113,10 @@ wait-capacities "$idle"
 for socket in 0 1; do
     name=$(printf "cpudevsocket%03d" "$socket")
     cpus=$((8 - socket))
-    got=$(dra-device "$name" '"\(.attributes["level"].string)/\(.attributes["dra.cpu/socketID"].int)/\(.attributes["dra.cpu/smtEnabled"].bool)/\(.attributes["dra.cpu/numCPUs"].int)/\(.attributes["resource.kubernetes.io/numaNode"])"')
+    got=$(dra-device "$name" '"\(.attributes["level"].string)/\(.attributes["socketID"].int)/\(.attributes["smtEnabled"].bool)/\(.attributes["numCPUs"].int)/\(.attributes["resource.kubernetes.io/numaNode"])"')
     [ "$got" == "socket/$socket/true/$cpus/null" ] ||
         error "device $name has level/socketID/smtEnabled/numCPUs/numaNode $got, expected socket/$socket/true/$cpus/null"
-    policy=$(dra-device "$name" '.capacity["dra.cpu/cpu"].requestPolicy | "\(.default)/\(.validRange.min)/\(.validRange.step)"')
+    policy=$(dra-device "$name" '.capacity["cpu"].requestPolicy | "\(.default)/\(.validRange.min)/\(.validRange.step)"')
     [ "$policy" == "1/1/1" ] ||
         error "device $name has request policy default/min/step $policy, expected 1/1/1"
 done
