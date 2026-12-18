@@ -35,6 +35,10 @@ type TopologyAwareClaimConfig struct {
 	// the policy's cpuClasses.
 	// +optional
 	CPUClass string `json:"cpuClass,omitempty"`
+	// CPUPriority is the priority of the CPUs to prefer for the claim: high,
+	// normal, low or none. Without it the claim uses defaultCPUPriority.
+	// +optional
+	CPUPriority string `json:"cpuPriority,omitempty"`
 }
 
 // ClaimMemoryPolicy is the memory policy of a claim. It is the same as

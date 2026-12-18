@@ -4170,6 +4170,14 @@ func TestClaimMemoryPolicies(t *testing.T) {
 			nil,
 		},
 		{
+			"options of another request",
+			[]resourceapi.DeviceAllocationConfiguration{
+				draTestClaimConfig(own, `{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig",`+
+					`"cpuPriority":"low"}`, "c"),
+			},
+			nil,
+		},
+		{
 			"relative nodes are indices",
 			[]resourceapi.DeviceAllocationConfiguration{
 				draTestClaimConfig(own, `{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig",`+
@@ -4192,15 +4200,19 @@ func TestClaimMemoryPolicies(t *testing.T) {
 	}
 }
 
-// Test that decodeClaimConfig reads the CPU class.
+// Test that decodeClaimConfig reads the CPU class and the CPU priority.
 func TestDecodeClaimConfig(t *testing.T) {
 	cfg, err := decodeClaimConfig([]byte(
-		`{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig","cpuClass":"powersave"}`))
+		`{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig","cpuClass":"powersave",` +
+			`"cpuPriority":"low"}`))
 	if err != nil {
 		t.Fatalf("failed to decode claim config: %v", err)
 	}
 	if cfg.CPUClass != "powersave" {
 		t.Errorf("got CPU class %q, expected %q", cfg.CPUClass, "powersave")
+	}
+	if cfg.CPUPriority != "low" {
+		t.Errorf("got CPU priority %q, expected %q", cfg.CPUPriority, "low")
 	}
 }
 
@@ -5216,5 +5228,282 @@ func TestConflictingClaimMemoryPolicies(t *testing.T) {
 				t.Errorf("got error %v, expected %q", err, tc.errMsg)
 			}
 		})
+	}
+}
+
+// draTestPrioPolicy returns a policy on the e2e VM with the low priority CPUs
+// 4-5 of node 1, and the CPUs of the default priority prio. CPU 15 is
+// reserved.
+func draTestPrioPolicy(t *testing.T, prio cfgapi.CPUPriority) (*policy, system.System, *cfgapi.Config) {
+	t.Setenv("OVERRIDE_SYS_ATOM_CPUS", "4-5")
+	sys := harness.NewMachine(t, draTestN4c16, harness.Host{})
+	cfg := draTestConfig("", "cpuset:15")
+	cfg.DefaultCPUPriority = prio
+	p, _ := draTestPolicy(t, sys, cfg)
+	return p, sys, cfg
+}
+
+// draTestCPUPriority is a claim config with the given CPU priority.
+func draTestCPUPriority(source resourceapi.AllocationConfigSource, prio string, requests ...string) resourceapi.DeviceAllocationConfiguration {
+	return draTestClaimConfig(source, fmt.Sprintf(
+		`{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig","cpuPriority":%q}`, prio), requests...)
+}
+
+// allocateClaimWithPrio allocates a claim with the given CPU priority. It
+// returns the claim's CPUs.
+func allocateClaimWithPrio(t *testing.T, p *policy, uid, prio string, result resourceapi.DeviceRequestAllocationResult) cpuset.CPUSet {
+	t.Helper()
+	claim := draTestClaimWithConfigs(uid, draTestCPUPriority(resourceapi.AllocationConfigSourceClaim, prio))
+	if _, err := p.AllocateClaim(claim, []resourceapi.DeviceRequestAllocationResult{result}); err != nil {
+		t.Fatalf("failed to allocate claim %s: %v", uid, err)
+	}
+	return p.allocations.claims[uid].ExclusiveCPUs()
+}
+
+// Test that a claim gets CPUs of its priority, and other CPUs of the device
+// when it has too few of them. A claim without a priority uses the default
+// priority.
+func TestClaimCPUPriority(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		prio     string
+		result   resourceapi.DeviceRequestAllocationResult
+		expected func(cpuset.CPUSet) bool
+	}{
+		{
+			"low",
+			"low",
+			draTestResult(1, "2"),
+			func(cpus cpuset.CPUSet) bool { return cpus.Equals(cpuset.New(4, 5)) },
+		},
+		{
+			"too few low",
+			"low",
+			draTestResult(1, "3"),
+			func(cpus cpuset.CPUSet) bool {
+				return cpus.Size() == 3 && cpuset.New(4, 5).IsSubsetOf(cpus) && cpus.IsSubsetOf(cpuset.New(4, 5, 6, 7))
+			},
+		},
+		{
+			"normal",
+			"normal",
+			draTestResult(1, "2"),
+			func(cpus cpuset.CPUSet) bool { return cpus.Equals(cpuset.New(6, 7)) },
+		},
+		{
+			"default normal",
+			"",
+			draTestResult(1, "2"),
+			func(cpus cpuset.CPUSet) bool { return cpus.Equals(cpuset.New(6, 7)) },
+		},
+		{
+			"low on a socket",
+			"low",
+			draTestSocketResult(0, "2"),
+			func(cpus cpuset.CPUSet) bool { return cpus.Equals(cpuset.New(4, 5)) },
+		},
+		{
+			"low on the machine",
+			"low",
+			draTestDeviceResult(draMachineDevice, "3"),
+			func(cpus cpuset.CPUSet) bool {
+				return cpus.Size() == 3 && cpuset.New(4, 5).IsSubsetOf(cpus) && cpus.IsSubsetOf(cpuset.New(4, 5, 6, 7))
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _, _ := draTestPrioPolicy(t, cfgapi.PriorityNormal)
+			claim := draTestClaim("a")
+			if tc.prio != "" {
+				claim = draTestClaimWithConfigs("a", draTestCPUPriority(resourceapi.AllocationConfigSourceClaim, tc.prio))
+			}
+			if _, err := p.AllocateClaim(claim, []resourceapi.DeviceRequestAllocationResult{tc.result}); err != nil {
+				t.Fatalf("failed to allocate claim: %v", err)
+			}
+			if cpus := p.allocations.claims["a"].ExclusiveCPUs(); !tc.expected(cpus) {
+				t.Errorf("claim got CPUs %s", cpus)
+			}
+		})
+	}
+}
+
+// Test that a claim with a bad CPU priority is refused.
+func TestClaimCPUPriorityRefused(t *testing.T) {
+	const own = resourceapi.AllocationConfigSourceClaim
+	p, _, _ := draTestPrioPolicy(t, "")
+	free := freeCPUs(p)
+	cpus := []resourceapi.DeviceRequestAllocationResult{draTestResult(1, "2")}
+
+	for _, tc := range []struct {
+		name    string
+		config  resourceapi.DeviceAllocationConfiguration
+		results []resourceapi.DeviceRequestAllocationResult
+		errMsg  string
+	}{
+		{"default", draTestCPUPriority(own, "default"), cpus, `unknown CPU priority "default"`},
+		{"unknown", draTestCPUPriority(own, "fast"), cpus, `unknown CPU priority "fast"`},
+		{
+			"memory result",
+			draTestCPUPriority(own, "low"),
+			[]resourceapi.DeviceRequestAllocationResult{draTestResult(1, "1"), draTestMemResult("memdevnuma000", "1Gi")},
+			`CPU priority "low" for result 1 on memory device memdevnuma000`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := p.AllocateClaim(draTestClaimWithConfigs("a", tc.config), tc.results)
+			if err == nil || !strings.Contains(err.Error(), tc.errMsg) {
+				t.Fatalf("got error %v, expected one with %q", err, tc.errMsg)
+			}
+			if _, ok := p.allocations.claims["a"]; ok {
+				t.Errorf("refused claim was allocated")
+			}
+			if got := freeCPUs(p); !got.Equals(free) {
+				t.Errorf("free CPUs are %s after a refused claim, expected %s", got, free)
+			}
+		})
+	}
+}
+
+// Test that the policy skips the CPU priority for a subrequest that the
+// scheduler did not pick, even if the priority is unknown.
+func TestClaimCPUPriorityUnselected(t *testing.T) {
+	const own = resourceapi.AllocationConfigSourceClaim
+	p, _, _ := draTestPrioPolicy(t, "")
+	claim := draTestClaimWithConfigs("a",
+		draTestCPUPriority(own, "fast", "cpus/large"),
+		draTestCPUPriority(own, "low", "cpus/small"))
+	results := []resourceapi.DeviceRequestAllocationResult{draTestRequest("cpus/small", 1, "2")}
+
+	if _, err := p.AllocateClaim(claim, results); err != nil {
+		t.Fatalf("failed to allocate claim: %v", err)
+	}
+	if got := p.allocations.claims["a"].prios; !slices.Equal(got, []string{"low"}) {
+		t.Errorf("claim a has CPU priorities %q, expected [\"low\"]", got)
+	}
+}
+
+// Test that a later config overrides the CPU priority of an earlier one.
+func TestClaimCPUPriorityOverride(t *testing.T) {
+	p, _, _ := draTestPrioPolicy(t, "")
+	claim := draTestClaimWithConfigs("a",
+		draTestCPUPriority(resourceapi.AllocationConfigSourceClass, "normal"),
+		draTestCPUPriority(resourceapi.AllocationConfigSourceClaim, "low", "b"))
+	if _, err := p.AllocateClaim(claim, []resourceapi.DeviceRequestAllocationResult{
+		draTestRequest("a", 1, "2"), draTestRequest("b", 1, "2"),
+	}); err != nil {
+		t.Fatalf("failed to allocate claim: %v", err)
+	}
+	c := p.allocations.claims["a"]
+	if expected := []string{"normal", "low"}; !slices.Equal(c.prios, expected) {
+		t.Errorf("claim has CPU priorities %q, expected %q", c.prios, expected)
+	}
+	if !c.results[1].Equals(cpuset.New(4, 5)) {
+		t.Errorf("low priority result got CPUs %s, expected 4-5", c.results[1])
+	}
+}
+
+// Test that a claim prepared again keeps its CPU priority, and that a claim
+// prepared again with another priority is refused.
+func TestClaimCPUPriorityAgain(t *testing.T) {
+	const own = resourceapi.AllocationConfigSourceClaim
+	p, _, _ := draTestPrioPolicy(t, "")
+	results := []resourceapi.DeviceRequestAllocationResult{draTestResult(1, "2")}
+
+	claim := draTestClaimWithConfigs("a", draTestCPUPriority(own, "low"))
+	for range 2 {
+		if _, err := p.AllocateClaim(claim, results); err != nil {
+			t.Fatalf("failed to allocate claim: %v", err)
+		}
+	}
+
+	for _, changed := range []*resourceapi.ResourceClaim{
+		draTestClaimWithConfigs("a", draTestCPUPriority(own, "high")),
+		draTestClaim("a"),
+	} {
+		_, err := p.AllocateClaim(changed, results)
+		if err == nil || !strings.Contains(err.Error(), `holds CPU priorities ["low"], but its configs give`) {
+			t.Errorf("got error %v for a changed CPU priority, expected a refusal", err)
+		}
+	}
+}
+
+// Test that a socket claim moved off CPUs for a NUMA claim keeps the CPUs of
+// its priority. The low priority CPUs are 6-7, so a claim keeping the first
+// CPUs would give them up.
+func TestMoveClaimCPUPriority(t *testing.T) {
+	t.Setenv("OVERRIDE_SYS_ATOM_CPUS", "6-7")
+	p, _ := draTestPolicy(t, harness.NewMachine(t, draTestN4c16, harness.Host{}), draTestConfig("", "cpuset:15"))
+	low := cpuset.New(6, 7)
+	node0, node1 := p.sys.Node(0).CPUSet(), p.sys.Node(1).CPUSet()
+
+	if a := allocateClaimWithPrio(t, p, "a", "low", draTestSocketResult(0, "4")); !a.Equals(node1) {
+		t.Fatalf("claim a got CPUs %s, expected %s", a, node1)
+	}
+	b := allocateClaim(t, p, "b", draTestResult(1, "2"))
+	if expected := node1.Difference(low); !b.Equals(expected) {
+		t.Errorf("claim b got CPUs %s, expected %s", b, expected)
+	}
+	moved := p.allocations.claims["a"].ExclusiveCPUs()
+	if moved.Size() != 4 || !low.IsSubsetOf(moved) || !moved.Difference(low).IsSubsetOf(node0) {
+		t.Errorf("claim a holds CPUs %s, expected CPUs %s and two CPUs of node 0", moved, low)
+	}
+}
+
+// Test that the policy saves and restores a claim's CPU priority, and that a
+// claim moved in a restart gets CPUs of its priority. CPUs 4-5 of node 1 and
+// 8-9 of node 2 are low priority.
+func TestRestoreClaimCPUPriority(t *testing.T) {
+	for _, move := range []bool{false, true} {
+		t.Run(fmt.Sprintf("move=%v", move), func(t *testing.T) {
+			t.Setenv("OVERRIDE_SYS_ATOM_CPUS", "4-5,8-9")
+			sys := harness.NewMachine(t, draTestN4c16, harness.Host{})
+			dir := t.TempDir()
+			cfg := draTestConfig("", "cpuset:15")
+			p, err := draRestart(t, dir, sys, cfg)
+			if err != nil {
+				t.Fatalf("failed to set up policy: %v", err)
+			}
+			a := allocateClaimWithPrio(t, p, "a", "low", draTestDeviceResult(draMachineDevice, "2"))
+			if !a.Equals(cpuset.New(4, 5)) {
+				t.Fatalf("claim a got CPUs %s, expected 4-5", a)
+			}
+
+			// Without CPU 4 the claim moves to the low priority CPUs of
+			// node 2, not to the free core of node 1.
+			expected := a
+			if move {
+				cfg = draTestConfig("", "cpuset:4,15")
+				expected = cpuset.New(8, 9)
+			}
+			p, err = draRestart(t, dir, sys, cfg)
+			if err != nil {
+				t.Fatalf("failed to restart policy: %v", err)
+			}
+			c := p.allocations.claims["a"]
+			if !slices.Equal(c.prios, []string{"low"}) {
+				t.Errorf("claim a has CPU priorities %q after a restart, expected %q", c.prios, []string{"low"})
+			}
+			if cpus := c.ExclusiveCPUs(); !cpus.Equals(expected) {
+				t.Errorf("claim a holds CPUs %s after a restart, expected %s", cpus, expected)
+			}
+		})
+	}
+}
+
+// Test that a socket claim gets the low priority CPUs of one node and other
+// CPUs of another node when the shared containers of the socket pool leave
+// fewer free CPUs than the first node has. Node 0 has 4 free normal CPUs.
+// Node 1 has the free low priority CPUs 4-5. The shared containers need 2 of
+// the 6 free CPUs.
+func TestClaimCPUPrioritySharedLoad(t *testing.T) {
+	p, _, _ := draTestPrioPolicy(t, cfgapi.PriorityNormal)
+	if b := allocateClaim(t, p, "b", draTestResult(1, "2")); !b.Equals(cpuset.New(6, 7)) {
+		t.Fatalf("claim b got CPUs %s, expected 6-7", b)
+	}
+	allocateShared(t, p, "shared", "1500m", "socket #0")
+
+	a := allocateClaimWithPrio(t, p, "a", "low", draTestSocketResult(0, "3"))
+	if a.Size() != 3 || !cpuset.New(4, 5).IsSubsetOf(a) {
+		t.Errorf("claim a got CPUs %s, expected CPUs 4-5 and one CPU of node 0", a)
 	}
 }
