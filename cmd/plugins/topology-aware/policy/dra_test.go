@@ -23,13 +23,16 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 
 	nri "github.com/containerd/nri/pkg/api"
 	cfgapi "github.com/containers/nri-plugins/pkg/apis/config/v1alpha1/resmgr/policy/topologyaware"
+	logger "github.com/containers/nri-plugins/pkg/log"
 	"github.com/containers/nri-plugins/pkg/resmgr/cache"
+	"github.com/containers/nri-plugins/pkg/resmgr/cpuclass"
 	libmem "github.com/containers/nri-plugins/pkg/resmgr/lib/memory"
 	policyapi "github.com/containers/nri-plugins/pkg/resmgr/policy"
 	system "github.com/containers/nri-plugins/pkg/sysfs"
@@ -1588,6 +1591,123 @@ func TestDRAPCIeRoots(t *testing.T) {
 	}
 	if got := published(); !reflect.DeepEqual(got, expected) {
 		t.Errorf("published PCIe roots %v with CPUs of socket 0 only, expected %v", got, expected)
+	}
+}
+
+// Test which CPU classes a claim may use.
+func TestClaimMayUseClass(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		class    cfgapi.CPUClass
+		expected bool
+	}{
+		{"frequencies", cfgapi.CPUClass{MinFreq: 800000, MaxFreq: 2000000, FreqGovernor: "powersave"}, true},
+		{"LP cores", cfgapi.CPUClass{PctPriority: "low"}, true},
+		{"HP cores", cfgapi.CPUClass{PctPriority: "high"}, false},
+		{"SST CLOS", cfgapi.CPUClass{SstClosID: ptr.To(0)}, false},
+		{"uncore minimum", cfgapi.CPUClass{UncoreMinFreq: 1200000}, false},
+		{"uncore maximum", cfgapi.CPUClass{UncoreMaxFreq: 2400000}, false},
+		{"turbo priority", cfgapi.CPUClass{TurboPriority: 1}, false},
+		{"64-byte name", cfgapi.CPUClass{Name: strings.Repeat("a", 64)}, true},
+		{"65-byte name", cfgapi.CPUClass{Name: strings.Repeat("a", 65)}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := claimMayUseClass(&tc.class); got != tc.expected {
+				t.Errorf("claim may use class: got %v, expected %v", got, tc.expected)
+			}
+		})
+	}
+}
+
+// draTestClassConfig is a configuration with the given CPU classes. Each
+// class has frequency settings only, unless turbo has it.
+func draTestClassConfig(turbo string, names ...string) *cfgapi.Config {
+	cfg := draTestConfig("", "cpuset:0,1")
+	for _, name := range names {
+		cc := &cfgapi.CPUClass{Name: name, MinFreq: 800000, MaxFreq: 2000000}
+		if name == turbo {
+			cc.TurboPriority = 1
+		}
+		cfg.CPUClasses = append(cfg.CPUClasses, cc)
+	}
+	return cfg
+}
+
+// Test that the CPU devices list the CPU classes a claim may use, and only
+// when the API server accepts list attributes.
+func TestDRACPUClasses(t *testing.T) {
+	var out strings.Builder
+	defer logger.SetOutput(logger.SetOutput(&out))
+
+	const warning = "claims for CPU classes cannot be scheduled"
+	sys := testServerSystem(t)
+	p, owner := draTestPolicy(t, sys, draTestClassConfig("", "powersave", "performance"))
+
+	published := func() map[string][]string {
+		classes := map[string][]string{}
+		for _, d := range owner.devices {
+			if attr, ok := d.Attributes[draAttrCPUClasses]; ok {
+				classes[d.Name] = attr.StringValues
+			}
+		}
+		return classes
+	}
+	cpuDevices := func(classes ...string) map[string][]string {
+		expected := map[string][]string{}
+		for _, d := range draDevicesWith(owner.devices, draCapacityCPU) {
+			expected[d.Name] = classes
+		}
+		if len(expected) == 0 {
+			t.Fatalf("no CPU devices published")
+		}
+		return expected
+	}
+
+	if got := published(); len(got) != 0 {
+		t.Errorf("published CPU classes %v without list attribute support", got)
+	}
+	if !strings.Contains(out.String(), warning) {
+		t.Errorf("no warning that claims for CPU classes cannot be scheduled")
+	}
+	if _, err := p.AllocateClaim(draTestClaim("a"), []resourceapi.DeviceRequestAllocationResult{
+		draTestResult(0, "2"),
+	}); err != nil {
+		t.Errorf("failed to allocate claim without a CPU class: %v", err)
+	}
+
+	owner.listAttributesSupported = true
+	out.Reset()
+	if err := p.Reconfigure(draTestClassConfig("", "powersave", "performance")); err != nil {
+		t.Fatalf("failed to reconfigure policy: %v", err)
+	}
+	if got, expected := published(), cpuDevices("performance", "powersave"); !reflect.DeepEqual(got, expected) {
+		t.Errorf("published CPU classes %v, expected %v", got, expected)
+	}
+	if strings.Contains(out.String(), warning) {
+		t.Errorf("warning that claims for CPU classes cannot be scheduled with list attribute support")
+	}
+
+	// The turbo class is left out. A new class is listed.
+	if err := p.Reconfigure(draTestClassConfig("turbo", "powersave", "performance", "turbo", "eco")); err != nil {
+		t.Fatalf("failed to reconfigure policy: %v", err)
+	}
+	if got, expected := published(), cpuDevices("eco", "performance", "powersave"); !reflect.DeepEqual(got, expected) {
+		t.Errorf("published CPU classes %v after adding eco, expected %v", got, expected)
+	}
+
+	// Without a class a claim may use, no device lists classes.
+	if err := p.Reconfigure(draTestClassConfig("turbo", "turbo")); err != nil {
+		t.Fatalf("failed to reconfigure policy: %v", err)
+	}
+	if got := published(); len(got) != 0 {
+		t.Errorf("published CPU classes %v without a class a claim may use", got)
+	}
+
+	if err := p.Reconfigure(draTestConfig("", "cpuset:0,1")); err != nil {
+		t.Fatalf("failed to reconfigure policy: %v", err)
+	}
+	if got := published(); len(got) != 0 {
+		t.Errorf("published CPU classes %v without CPU classes", got)
 	}
 }
 
@@ -4038,6 +4158,18 @@ func TestClaimMemoryPolicies(t *testing.T) {
 			nil,
 		},
 		{
+			"another subrequest with nodes not on the host",
+			[]resourceapi.DeviceAllocationConfiguration{draTestMemoryPolicy(own, "bind", "63", "b/large")},
+			nil,
+		},
+		{
+			"CPU class of another request",
+			[]resourceapi.DeviceAllocationConfiguration{
+				draTestClaimConfig(own, `{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig","cpuClass":"powersave"}`, "c"),
+			},
+			nil,
+		},
+		{
 			"relative nodes are indices",
 			[]resourceapi.DeviceAllocationConfiguration{
 				draTestClaimConfig(own, `{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig",`+
@@ -4057,6 +4189,18 @@ func TestClaimMemoryPolicies(t *testing.T) {
 				t.Errorf("got memory policies %v, expected %v", got, tc.expect)
 			}
 		})
+	}
+}
+
+// Test that decodeClaimConfig reads the CPU class.
+func TestDecodeClaimConfig(t *testing.T) {
+	cfg, err := decodeClaimConfig([]byte(
+		`{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig","cpuClass":"powersave"}`))
+	if err != nil {
+		t.Fatalf("failed to decode claim config: %v", err)
+	}
+	if cfg.CPUClass != "powersave" {
+		t.Errorf("got CPU class %q, expected %q", cfg.CPUClass, "powersave")
 	}
 }
 
@@ -4089,8 +4233,13 @@ func TestClaimConfigRefused(t *testing.T) {
 		},
 		{
 			"unknown field",
-			draTestClaimConfig(own, `{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig","cpuClass":"hp"}`),
-			`unknown field "cpuClass"`,
+			draTestClaimConfig(own, `{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig","irqAffinity":"none"}`),
+			`unknown field "irqAffinity"`,
+		},
+		{
+			"CPU class",
+			draTestClaimConfig(own, `{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig","cpuClass":"powersave"}`),
+			`CPU class "powersave": the node has no CPU classes`,
 		},
 		{
 			"not JSON",
@@ -4233,6 +4382,559 @@ func TestClaimMemoryPolicyAgain(t *testing.T) {
 			t.Errorf("got error %v for changed configs, expected a refusal", err)
 		}
 	}
+}
+
+// draTestClassPolicy returns a policy with the CPU classes that
+// draTestAddClasses adds. The class handler runs dry, and its log goes to the
+// returned builder.
+func draTestClassPolicy(t *testing.T, defaultClass string) (*policy, *strings.Builder) {
+	t.Helper()
+	out := draTestClassLog(t)
+	sys := testServerSystem(t)
+	cfg := draTestConfig("", draTestReserved(sys))
+	draTestAddClasses(cfg, defaultClass)
+	p, _ := draTestPolicy(t, sys, cfg)
+	out.Reset()
+	return p, out
+}
+
+// draTestAddClasses adds five CPU classes to cfg. A claim may use shared,
+// powersave and performance. It may not use hp and turbo. The shared pool gets
+// shared.
+func draTestAddClasses(cfg *cfgapi.Config, defaultClass string) {
+	cfg.CPUClasses = []*cfgapi.CPUClass{
+		{Name: "shared", MinFreq: 1000000},
+		{Name: "powersave", MinFreq: 800000},
+		{Name: "performance", MinFreq: 2000000},
+		{Name: "hp", PctPriority: "high"},
+		{Name: "turbo", TurboPriority: 1},
+	}
+	cfg.SharedPoolCpuClass = "shared"
+	cfg.DefaultExclusiveCpuClass = defaultClass
+}
+
+// draTestClassLog makes the class handler run dry until the test ends. It
+// returns the builder that gets the log.
+func draTestClassLog(t *testing.T) *strings.Builder {
+	t.Helper()
+	out := &strings.Builder{}
+	oldOut := logger.SetOutput(out)
+	dry := cpuclass.SetDryRun(true)
+	t.Cleanup(func() {
+		cpuclass.SetDryRun(dry)
+		logger.SetOutput(oldOut)
+	})
+	return out
+}
+
+// draTestDryRunMin matches the class handler's dry run line for a CPU's
+// minimum frequency.
+var draTestDryRunMin = regexp.MustCompile(`dry run: cpu(\d+) min (\d+) kHz`)
+
+// draTestClassesSet returns the CPU classes the class handler set since the
+// last call, by CPU, and clears the log. It finds a class by its minimum
+// frequency.
+func draTestClassesSet(out *strings.Builder) map[int]string {
+	classes := map[int]string{}
+	for _, m := range draTestDryRunMin.FindAllStringSubmatch(out.String(), -1) {
+		cpu, _ := strconv.Atoi(m[1])
+		kHz, _ := strconv.Atoi(m[2])
+		for _, cc := range opt.CPUClasses {
+			if int(cc.MinFreq) == kHz {
+				classes[cpu] = cc.Name
+			}
+		}
+	}
+	out.Reset()
+	return classes
+}
+
+// draTestClassOn returns the class on each CPU.
+func draTestClassOn(class string, cpus ...cpuset.CPUSet) map[int]string {
+	classes := map[int]string{}
+	for _, set := range cpus {
+		for _, cpu := range set.UnsortedList() {
+			classes[cpu] = class
+		}
+	}
+	return classes
+}
+
+// draTestCPUClass is a claim config with the CPU class, for the given
+// requests.
+func draTestCPUClass(source resourceapi.AllocationConfigSource, class string, requests ...string) resourceapi.DeviceAllocationConfiguration {
+	return draTestClaimConfig(source, fmt.Sprintf(
+		`{"apiVersion":"config.nri/v1alpha1","kind":"TopologyAwareClaimConfig","cpuClass":%q}`, class), requests...)
+}
+
+// Test that each claim result gets the CPU class that the configs give its
+// request.
+func TestClaimCPUClasses(t *testing.T) {
+	const (
+		class = resourceapi.AllocationConfigSourceClass
+		own   = resourceapi.AllocationConfigSourceClaim
+	)
+	p, _ := draTestClassPolicy(t, "")
+	results := []resourceapi.DeviceRequestAllocationResult{
+		draTestRequest("a", 0, "1"),
+		draTestRequest("b/small", 1, "1"),
+	}
+
+	for _, tc := range []struct {
+		name    string
+		configs []resourceapi.DeviceAllocationConfiguration
+		expect  []string
+	}{
+		{"no configs", nil, nil},
+		{
+			"no CPU class",
+			[]resourceapi.DeviceAllocationConfiguration{draTestMemoryPolicy(own, "interleave", "cpu-nodes")},
+			nil,
+		},
+		{
+			"all requests",
+			[]resourceapi.DeviceAllocationConfiguration{draTestCPUClass(class, "powersave")},
+			[]string{"powersave", "powersave"},
+		},
+		{
+			"one request",
+			[]resourceapi.DeviceAllocationConfiguration{draTestCPUClass(own, "powersave", "a")},
+			[]string{"powersave", ""},
+		},
+		{
+			"main request of a subrequest",
+			[]resourceapi.DeviceAllocationConfiguration{draTestCPUClass(own, "powersave", "b")},
+			[]string{"", "powersave"},
+		},
+		{
+			"another subrequest",
+			[]resourceapi.DeviceAllocationConfiguration{draTestCPUClass(own, "powersave", "b/large")},
+			nil,
+		},
+		{
+			"same class in the class and the claim",
+			[]resourceapi.DeviceAllocationConfiguration{
+				draTestCPUClass(class, "powersave"),
+				draTestCPUClass(own, "powersave", "a"),
+			},
+			[]string{"powersave", "powersave"},
+		},
+		{
+			"a class for each request",
+			[]resourceapi.DeviceAllocationConfiguration{
+				draTestCPUClass(class, "powersave", "a"),
+				draTestCPUClass(own, "performance", "b"),
+			},
+			[]string{"powersave", "performance"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := p.AllocateClaim(draTestClaimWithConfigs(tc.name, tc.configs...), results); err != nil {
+				t.Fatalf("failed to allocate claim: %v", err)
+			}
+			if got := p.allocations.claims[tc.name].classes; !reflect.DeepEqual(got, tc.expect) {
+				t.Errorf("got CPU classes %q, expected %q", got, tc.expect)
+			}
+			if err := p.ReleaseClaim(types.UID(tc.name), false); err != nil {
+				t.Fatalf("failed to release claim: %v", err)
+			}
+		})
+	}
+}
+
+// Test that the prepare sets each claim result's CPU class on its CPUs. The
+// release then sets the shared pool class on them.
+func TestClaimCPUClassOnCPUs(t *testing.T) {
+	p, out := draTestClassPolicy(t, "")
+	claim := draTestClaimWithConfigs("a", draTestCPUClass(resourceapi.AllocationConfigSourceClaim, "powersave", "b"))
+	if _, err := p.AllocateClaim(claim, []resourceapi.DeviceRequestAllocationResult{
+		draTestRequest("a", 0, "2"), draTestRequest("b", 1, "2"),
+	}); err != nil {
+		t.Fatalf("failed to allocate claim: %v", err)
+	}
+	b := p.allocations.claims["a"].results[1]
+	if got, expected := draTestClassesSet(out), draTestClassOn("powersave", b); !reflect.DeepEqual(got, expected) {
+		t.Errorf("prepare set CPU classes %v, expected %v", got, expected)
+	}
+
+	if err := p.ReleaseClaim("a", false); err != nil {
+		t.Fatalf("failed to release claim: %v", err)
+	}
+	// The CPUs of request a have the shared class already.
+	if got, expected := draTestClassesSet(out), draTestClassOn("shared", b); !reflect.DeepEqual(got, expected) {
+		t.Errorf("release set CPU classes %v, expected %v", got, expected)
+	}
+}
+
+// Test that a claim result without a CPU class gets defaultExclusiveCPUClass
+// if a claim may use it. Otherwise it gets no class, and the start logs this.
+func TestClaimDefaultCPUClass(t *testing.T) {
+	const logged = "DRA claims do not get defaultExclusiveCPUClass"
+	for _, tc := range []struct {
+		name         string
+		defaultClass string
+		expect       string
+		logged       bool
+	}{
+		{"usable default", "powersave", "powersave", false},
+		{"HP default", "hp", "", true},
+		{"no default", "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, out := draTestClassPolicy(t, tc.defaultClass)
+			if err := p.Reconfigure(p.cfg); err != nil {
+				t.Fatalf("failed to reconfigure policy: %v", err)
+			}
+			if got := strings.Contains(out.String(), logged); got != tc.logged {
+				t.Errorf("start logged %q: %v, expected %v", logged, got, tc.logged)
+			}
+			out.Reset()
+
+			claim := draTestClaimWithConfigs("a", draTestCPUClass(resourceapi.AllocationConfigSourceClaim, "performance", "b"))
+			if _, err := p.AllocateClaim(claim, []resourceapi.DeviceRequestAllocationResult{
+				draTestRequest("a", 0, "2"), draTestRequest("b", 1, "2"),
+			}); err != nil {
+				t.Fatalf("failed to allocate claim: %v", err)
+			}
+			c := p.allocations.claims["a"]
+			expected := draTestClassOn("performance", c.results[1])
+			if tc.expect != "" {
+				maps.Copy(expected, draTestClassOn(tc.expect, c.results[0]))
+			}
+			if got := draTestClassesSet(out); !reflect.DeepEqual(got, expected) {
+				t.Errorf("prepare set CPU classes %v, expected %v", got, expected)
+			}
+			// The default class is not saved with the claim.
+			if got, expected := c.classes, []string{"", "performance"}; !reflect.DeepEqual(got, expected) {
+				t.Errorf("claim holds CPU classes %q, expected %q", got, expected)
+			}
+		})
+	}
+}
+
+// Test that a claim with a CPU class which cannot be applied is refused,
+// allocates nothing and sets no class.
+func TestClaimCPUClassRefused(t *testing.T) {
+	const (
+		class = resourceapi.AllocationConfigSourceClass
+		own   = resourceapi.AllocationConfigSourceClaim
+	)
+	p, out := draTestClassPolicy(t, "")
+	free := freeCPUs(p)
+	cpus := []resourceapi.DeviceRequestAllocationResult{draTestResult(0, "2")}
+
+	for _, tc := range []struct {
+		name    string
+		configs []resourceapi.DeviceAllocationConfiguration
+		results []resourceapi.DeviceRequestAllocationResult
+		errMsg  string
+	}{
+		{
+			"unknown class",
+			[]resourceapi.DeviceAllocationConfiguration{draTestCPUClass(own, "fast")},
+			cpus,
+			`unknown CPU class "fast"`,
+		},
+		{
+			"HP class",
+			[]resourceapi.DeviceAllocationConfiguration{draTestCPUClass(own, "hp")},
+			cpus,
+			`a claim may not use CPU class "hp"`,
+		},
+		{
+			"turbo class",
+			[]resourceapi.DeviceAllocationConfiguration{draTestCPUClass(own, "turbo")},
+			cpus,
+			`a claim may not use CPU class "turbo"`,
+		},
+		{
+			"memory result",
+			[]resourceapi.DeviceAllocationConfiguration{draTestCPUClass(own, "powersave")},
+			[]resourceapi.DeviceRequestAllocationResult{draTestResult(0, "1"), draTestMemResult("memdevnuma000", "1Gi")},
+			`CPU class "powersave" for result 1 on memory device memdevnuma000`,
+		},
+		{
+			"two classes for one result",
+			[]resourceapi.DeviceAllocationConfiguration{
+				draTestCPUClass(class, "powersave"),
+				draTestCPUClass(own, "performance"),
+			},
+			cpus,
+			`config 1: CPU class "performance" for result 0, but an earlier config gives "powersave"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := p.AllocateClaim(draTestClaimWithConfigs("a", tc.configs...), tc.results)
+			if err == nil || !strings.Contains(err.Error(), tc.errMsg) {
+				t.Fatalf("got error %v, expected one with %q", err, tc.errMsg)
+			}
+			if _, ok := p.allocations.claims["a"]; ok {
+				t.Errorf("refused claim was allocated")
+			}
+			if got := freeCPUs(p); !got.Equals(free) {
+				t.Errorf("free CPUs are %s after a refused claim, expected %s", got, free)
+			}
+			if got := draTestClassesSet(out); len(got) != 0 {
+				t.Errorf("refused claim set CPU classes %v", got)
+			}
+		})
+	}
+}
+
+// Test that a claim prepared again keeps its CPU class, and that a claim
+// prepared again with another class is refused.
+func TestClaimCPUClassAgain(t *testing.T) {
+	const own = resourceapi.AllocationConfigSourceClaim
+	p, _ := draTestClassPolicy(t, "")
+	results := []resourceapi.DeviceRequestAllocationResult{draTestResult(0, "2")}
+
+	claim := draTestClaimWithConfigs("a", draTestCPUClass(own, "powersave"))
+	for range 2 {
+		if _, err := p.AllocateClaim(claim, results); err != nil {
+			t.Fatalf("failed to allocate claim: %v", err)
+		}
+	}
+
+	for _, changed := range []*resourceapi.ResourceClaim{
+		draTestClaimWithConfigs("a", draTestCPUClass(own, "performance")),
+		draTestClaim("a"),
+	} {
+		_, err := p.AllocateClaim(changed, results)
+		if err == nil || !strings.Contains(err.Error(), `holds CPU classes ["powersave"], but its configs give`) {
+			t.Errorf("got error %v for a changed CPU class, expected a refusal", err)
+		}
+	}
+}
+
+// Test that the policy saves and restores a claim's CPU classes.
+func TestClaimCPUClassesSurviveRestore(t *testing.T) {
+	p, _ := draTestClassPolicy(t, "")
+	claim := draTestClaimWithConfigs("a", draTestCPUClass(resourceapi.AllocationConfigSourceClaim, "powersave", "b"))
+	if _, err := p.AllocateClaim(claim, []resourceapi.DeviceRequestAllocationResult{
+		draTestRequest("a", 0, "1"), draTestRequest("b", 1, "1"),
+	}); err != nil {
+		t.Fatalf("failed to allocate claim: %v", err)
+	}
+	allocateClaim(t, p, "none", draTestResult(0, "1"))
+
+	data, err := p.allocations.MarshalJSON()
+	if err != nil {
+		t.Fatalf("failed to save allocations: %v", err)
+	}
+	restored := p.newAllocations()
+	if err := restored.UnmarshalJSON(data); err != nil {
+		t.Fatalf("failed to restore allocations: %v", err)
+	}
+
+	for _, uid := range []string{"a", "none"} {
+		if want, got := p.allocations.claims[uid].classes, restored.claims[uid].classes; !reflect.DeepEqual(got, want) {
+			t.Errorf("claim %s: restored CPU classes %q, expected %q", uid, got, want)
+		}
+	}
+}
+
+// Test that a socket claim keeps its CPU class when a NUMA claim moves it. Its
+// new CPUs get its class. The CPUs it gives up get the NUMA claim's class.
+// Undoing the NUMA claim moves the class back.
+func TestMoveClaimCPUClass(t *testing.T) {
+	const own = resourceapi.AllocationConfigSourceClaim
+	for _, undo := range []bool{false, true} {
+		t.Run(fmt.Sprintf("undo=%v", undo), func(t *testing.T) {
+			out := draTestClassLog(t)
+			cfg := draTestConfig("", "")
+			draTestAddClasses(cfg, "")
+			p, busy, _ := draMoveTestPolicy(t, cfg)
+			allocate := func(uid, class string, result resourceapi.DeviceRequestAllocationResult) cpuset.CPUSet {
+				claim := draTestClaimWithConfigs(uid, draTestCPUClass(own, class))
+				if _, err := p.AllocateClaim(claim, []resourceapi.DeviceRequestAllocationResult{result}); err != nil {
+					t.Fatalf("failed to allocate claim %s: %v", uid, err)
+				}
+				return p.allocations.claims[uid].ExclusiveCPUs()
+			}
+
+			a := allocate("a", "powersave", draTestSocketResult(0, "4"))
+			out.Reset()
+			b := allocate("b", "performance", draTestResult(busy, "4"))
+			moved := p.allocations.claims["a"].ExclusiveCPUs()
+			if moved.Equals(a) {
+				t.Fatalf("claim a holds CPUs %s, expected it to move", a)
+			}
+			expected := draTestClassOn("powersave", moved)
+			maps.Copy(expected, draTestClassOn("performance", b))
+			if got := draTestClassesSet(out); !reflect.DeepEqual(got, expected) {
+				t.Errorf("claim b set CPU classes %v, expected %v", got, expected)
+			}
+
+			if err := p.ReleaseClaim("b", undo); err != nil {
+				t.Fatalf("failed to release claim b: %v", err)
+			}
+			expected = draTestClassOn("shared", b)
+			if undo {
+				maps.Copy(expected, draTestClassOn("shared", moved))
+				maps.Copy(expected, draTestClassOn("powersave", a))
+			}
+			if got := draTestClassesSet(out); !reflect.DeepEqual(got, expected) {
+				t.Errorf("releasing claim b set CPU classes %v, expected %v", got, expected)
+			}
+		})
+	}
+}
+
+// draTestClaimClassesAfterReset returns each CPU's class after the policy has
+// reset all CPU classes. Claim a's CPUs have powersave. All other CPUs have
+// shared.
+func draTestClaimClassesAfterReset(p *policy) map[int]string {
+	a := p.allocations.claims["a"].ExclusiveCPUs()
+	classes := draTestClassOn("shared", p.allowed.Difference(a))
+	maps.Copy(classes, draTestClassOn("powersave", a))
+	return classes
+}
+
+// Test that a reconfiguration keeps a claim's CPU class. The reconfiguration
+// sets the class on the claim's CPUs again.
+func TestReconfigureKeepsClaimCPUClass(t *testing.T) {
+	p, out := draTestClassPolicy(t, "")
+	allocateClaimWithClass(t, p, "a", "powersave")
+	out.Reset()
+
+	cfg := p.cfg.DeepCopy()
+	cfg.ColocatePods = true
+	if err := p.Reconfigure(cfg); err != nil {
+		t.Fatalf("failed to reconfigure policy: %v", err)
+	}
+	if got, expected := draTestClassesSet(out), draTestClaimClassesAfterReset(p); !reflect.DeepEqual(got, expected) {
+		t.Errorf("reconfiguration set CPU classes %v, expected %v", got, expected)
+	}
+	// The claim kept its class, so preparing it again succeeds.
+	allocateClaimWithClass(t, p, "a", "powersave")
+}
+
+// draTestDropClass returns a copy of cfg without the CPU class powersave. With
+// hp, the copy keeps powersave and makes it a class for HP cores.
+func draTestDropClass(cfg *cfgapi.Config, hp bool) *cfgapi.Config {
+	cfg = cfg.DeepCopy()
+	i := slices.IndexFunc(cfg.CPUClasses, func(cc *cfgapi.CPUClass) bool { return cc.Name == "powersave" })
+	if hp {
+		cfg.CPUClasses[i].PctPriority = "high"
+	} else {
+		cfg.CPUClasses = slices.Delete(cfg.CPUClasses, i, i+1)
+	}
+	return cfg
+}
+
+// Test that a reconfiguration fails when it removes a claim's CPU class or
+// makes it a class for HP cores. The old configuration stays. The claim's CPUs
+// keep the class.
+func TestReconfigureRefusesHeldClass(t *testing.T) {
+	for _, hp := range []bool{false, true} {
+		t.Run(fmt.Sprintf("hp=%v", hp), func(t *testing.T) {
+			p, out := draTestClassPolicy(t, "")
+			a := allocateClaimWithClass(t, p, "a", "powersave")
+			out.Reset()
+
+			err := p.Reconfigure(draTestDropClass(p.cfg, hp))
+			if err == nil || !strings.Contains(err.Error(), "DRA claim a holds a CPU class") {
+				t.Fatalf("got error %v, expected one naming claim a", err)
+			}
+			if got := draTestClassesSet(out); len(got) != 0 {
+				t.Errorf("refused reconfiguration set CPU classes %v, expected none", got)
+			}
+			if err := p.checkClaimClass("powersave"); err != nil {
+				t.Errorf("old configuration lost after a refused reconfiguration: %v", err)
+			}
+			if again := allocateClaimWithClass(t, p, "a", "powersave"); !again.Equals(a) {
+				t.Errorf("claim a has CPUs %s after a refused reconfiguration, expected %s", again, a)
+			}
+		})
+	}
+}
+
+// Test that a restart fails when its configuration removes a claim's CPU class
+// or makes it a class for HP cores. The failed restart sets no CPU classes.
+// The saved claim stays. A restart with the old configuration restores it with
+// its class.
+func TestRestoreRefusesHeldClass(t *testing.T) {
+	sys := testServerSystem(t)
+	for _, hp := range []bool{false, true} {
+		t.Run(fmt.Sprintf("hp=%v", hp), func(t *testing.T) {
+			out := draTestClassLog(t)
+			dir := t.TempDir()
+			cfg := draTestConfig("", draTestReserved(sys))
+			draTestAddClasses(cfg, "")
+			p, err := draRestart(t, dir, sys, cfg)
+			if err != nil {
+				t.Fatalf("failed to set up policy: %v", err)
+			}
+			a := allocateClaimWithClass(t, p, "a", "powersave")
+			out.Reset()
+
+			_, err = draRestart(t, dir, sys, draTestDropClass(cfg, hp))
+			if err == nil || !strings.Contains(err.Error(), "DRA claim a holds a CPU class") {
+				t.Fatalf("got error %v, expected one naming claim a", err)
+			}
+			if got := draTestClassesSet(out); len(got) != 0 {
+				t.Errorf("refused restart set CPU classes %v, expected none", got)
+			}
+
+			out.Reset()
+			p, err = draRestart(t, dir, sys, cfg)
+			if err != nil {
+				t.Fatalf("failed to restart policy with the old configuration: %v", err)
+			}
+			if got := p.allocations.claims["a"].ExclusiveCPUs(); !got.Equals(a) {
+				t.Errorf("claim a has CPUs %s after a restart, expected %s", got, a)
+			}
+			if got, expected := draTestClassesSet(out), draTestClaimClassesAfterReset(p); !reflect.DeepEqual(got, expected) {
+				t.Errorf("restart set CPU classes %v, expected %v", got, expected)
+			}
+		})
+	}
+}
+
+// Test that a restart sets a claim's CPU class on its CPUs again. A claim that
+// moves to other CPUs gets the class on its new CPUs.
+func TestRestoreClaimCPUClass(t *testing.T) {
+	sys := testServerSystem(t)
+	for _, move := range []bool{false, true} {
+		t.Run(fmt.Sprintf("move=%v", move), func(t *testing.T) {
+			out := draTestClassLog(t)
+			dir := t.TempDir()
+			cfg := draTestConfig("", draTestReserved(sys))
+			draTestAddClasses(cfg, "")
+			p, err := draRestart(t, dir, sys, cfg)
+			if err != nil {
+				t.Fatalf("failed to set up policy: %v", err)
+			}
+			a := allocateClaimWithClass(t, p, "a", "powersave")
+			out.Reset()
+
+			if move {
+				cfg = draTestConfig("", "cpuset:"+cpuset.New(a.List()[0]).String())
+				draTestAddClasses(cfg, "")
+			}
+			p, err = draRestart(t, dir, sys, cfg)
+			if err != nil {
+				t.Fatalf("failed to restart policy: %v", err)
+			}
+			if moved := !p.allocations.claims["a"].ExclusiveCPUs().Equals(a); moved != move {
+				t.Fatalf("claim a moved: %v, expected %v", moved, move)
+			}
+			if got, expected := draTestClassesSet(out), draTestClaimClassesAfterReset(p); !reflect.DeepEqual(got, expected) {
+				t.Errorf("restart set CPU classes %v, expected %v", got, expected)
+			}
+		})
+	}
+}
+
+// allocateClaimWithClass allocates a claim for 2 CPUs on NUMA node 0 with the
+// given CPU class. It returns the claim's CPUs.
+func allocateClaimWithClass(t *testing.T, p *policy, uid, class string) cpuset.CPUSet {
+	t.Helper()
+	claim := draTestClaimWithConfigs(uid, draTestCPUClass(resourceapi.AllocationConfigSourceClaim, class))
+	if _, err := p.AllocateClaim(claim, []resourceapi.DeviceRequestAllocationResult{draTestResult(0, "2")}); err != nil {
+		t.Fatalf("failed to allocate claim %s: %v", uid, err)
+	}
+	return p.allocations.claims[uid].ExclusiveCPUs()
 }
 
 // Test that the memory policies of a claim are saved and restored with it.

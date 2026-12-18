@@ -1430,7 +1430,9 @@ The topology-aware policy can allocate CPUs and memory to Kubernetes
 [Dynamic Resource Allocation](https://kubernetes.io/docs/concepts/scheduling-eviction/dynamic-resource-allocation/)
 (DRA) claims. With DRA enabled (`config.dra.enabled: true` in the Helm
 chart), the plugin registers the DRA driver `topology-aware.nri.io`, and the
-chart adds a `DeviceClass` of the same name. A pod uses a `ResourceClaim` to
+chart adds a `DeviceClass` of the same name. The chart also adds a `DeviceClass`
+for each CPU class that a claim may use. See
+[CPU Class of a Claim](#cpu-class-of-a-claim). A pod uses a `ResourceClaim` to
 claim CPUs or memory on a NUMA node, a socket or the machine. The scheduler
 picks a node with enough capacity. The policy runs the containers of the pod
 on the claimed CPUs and memory nodes.
@@ -1449,8 +1451,10 @@ on the claimed CPUs and memory nodes.
   The gate also makes the scheduler count claimed memory against the `memory`
   resource of the node.
 - The `DRAListTypeAttributes` feature gate (alpha) is optional. The plugin
-  checks at start whether the API server accepts list attributes, and
-  publishes the `pcieRoot` attribute only then.
+  checks at start whether the API server accepts list attributes. It
+  publishes the `pcieRoot` and `cpuClasses` attributes only then. Without
+  them, claims for a CPU class cannot be scheduled. The plugin then logs a
+  warning at start. Claims without a CPU class work as before.
 
 ### Devices
 
@@ -1490,6 +1494,19 @@ already allocated keep their CPUs. The devices have these attributes:
 | `smtEnabled` | bool | whether the CPUs have hyperthreading enabled |
 | `numCPUs` | int | the number of CPUs of the device, without the reserved CPUs |
 | `resource.kubernetes.io/pcieRoot` | list of strings | the PCIe roots of the sockets of the CPUs, with `DRAListTypeAttributes` only |
+| `cpuClasses` | list of strings | the CPU classes a claim may use, with `DRAListTypeAttributes` only |
+
+The `cpuClasses` attribute lists the sorted names of the
+[CPU classes](#cpu-class-definitions) a claim may use. A claim may not use a
+class with `pctPriority: high`. Such a class is for HP cores. The policy does
+not count the HP cores that claims take. A claim may not use a class with
+`sstClosID` either. Its CLOS settings can make it a class for HP cores. It may
+not use a class with `uncoreMinFreq`, `uncoreMaxFreq` or `turboPriority`
+either. These settings act on a whole
+package or die. A claim with them would change the CPUs of other workloads.
+The API server refuses a class name longer than 64 bytes in the attribute, so
+a claim may not use such a class. A device has no `cpuClasses` when no class
+is usable. The list changes with each reconfiguration.
 
 Which IDs a device has depends only on its level, so a selector works the
 same way on every machine. A socket device has no `numaNode`, even when its
@@ -1848,6 +1865,104 @@ unprepares it, and the kubelet cannot do that while the plugin is down, so the
 drained pods stay in Terminating. Once the plugin starts without the cache,
 the kubelet unprepares their claims and the pods go away. Pods which the drain
 leaves running, such as DaemonSet pods, lose the CPUs of their claims.
+
+### CPU Class of a Claim
+
+A claim, or its device class, can set the [CPU class](#cpu-class-definitions)
+of the claimed CPUs. The `cpuClass` field of a `TopologyAwareClaimConfig`
+names an entry in `cpuClasses`.
+
+The Helm chart adds a `DeviceClass` named `<class>.topology-aware.nri.io` for
+each class in `config.cpuClasses` that a claim may use. Its selector picks only
+CPU devices that list the class in their `cpuClasses` attribute. Its config sets
+`cpuClass` to the class. The chart fails to render when a class name does not
+fit in a `DeviceClass` name. The error names the class. A class name may have
+only lowercase letters, digits, `-` and `.`. It must start and end with a
+letter or a digit. With DRA enabled, every class that a claim may use needs
+such a name, even a class that no claim uses. Rename the class to install the
+chart.
+
+This claim takes two CPUs and runs them with the `powersave` class:
+
+```yaml
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: powersave-cpus
+spec:
+  spec:
+    devices:
+      requests:
+      - name: cpus
+        exactly:
+          deviceClassName: powersave.topology-aware.nri.io
+          capacity:
+            requests:
+              cpu: "2"
+```
+
+The chart makes the device classes at install. A class added later through
+the `TopologyAwarePolicy` custom resource has no `DeviceClass`. Write one in
+the form that the chart uses. This one is for the class `eco`:
+
+```yaml
+apiVersion: resource.k8s.io/v1
+kind: DeviceClass
+metadata:
+  name: eco.topology-aware.nri.io
+spec:
+  selectors:
+    - cel:
+        expression: >-
+          device.driver == "topology-aware.nri.io" &&
+          "cpuClasses" in device.attributes["topology-aware.nri.io"] &&
+          "eco" in device.attributes["topology-aware.nri.io"].cpuClasses
+  config:
+    - opaque:
+        driver: topology-aware.nri.io
+        parameters:
+          apiVersion: config.nri/v1alpha1
+          kind: TopologyAwareClaimConfig
+          cpuClass: eco
+```
+
+The device class selector keeps the claim on nodes that can apply the class.
+The policy sets the class on the claimed CPUs when the kubelet prepares the
+claim. The pod can have any QoS class, because claimed CPUs are always
+exclusive. A config with a `requests` list sets the class only on the CPUs of
+those requests. When the claim is released, its CPUs get the
+`sharedPoolCPUClass`. The policy may fail to write a class setting to sysfs.
+It then logs the error. The claim still prepares.
+
+A request without `cpuClass` gets the `defaultExclusiveCPUClass`, as a
+Guaranteed container without the `cpu-class` annotation does. The policy does
+not save the default class with the claim. After a reconfiguration, claims
+without a class get the new default. If a claim may not use the default
+class, requests without `cpuClass` get no class. The policy then logs at
+start that claims do not get the default class.
+
+A reconfiguration fails if it removes a class that a claim holds. It also
+fails if it changes the class so that a claim may not use it. The old
+configuration then stays. A restart with such a configuration fails. The
+configuration status names the claim. The saved claims stay. Revert the
+configuration to start the plugin again.
+
+Preparing fails in these cases. The pod events say why.
+
+- The configuration has no CPU classes.
+- No class in `cpuClasses` has the name.
+- The class is one that a claim may not use. The `cpuClasses` attribute of
+  the devices lists the classes a claim may use.
+- The config sets `cpuClass` for a request on a memory device. A config
+  without a `requests` list applies to every request. So in a claim with
+  memory requests, a config with `cpuClass` must list the CPU requests.
+- Two configs set different classes for one request.
+
+For `memoryPolicy`, a later config overrides an earlier one. The claim's own
+config comes after the config of its device class. `cpuClass` does not follow
+this rule. A device class can select devices by their `cpuClasses` and set the
+class in its config. The scheduler picks the devices for that class. So the
+claim's own config must not change it.
 
 ### Known Limitations
 

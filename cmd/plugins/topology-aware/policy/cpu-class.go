@@ -16,7 +16,12 @@ package topologyaware
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 
+	resourceapi "k8s.io/api/resource/v1"
+
+	cfgapi "github.com/containers/nri-plugins/pkg/apis/config/v1alpha1/resmgr/policy/topologyaware"
 	"github.com/containers/nri-plugins/pkg/resmgr/cache"
 	"github.com/containers/nri-plugins/pkg/utils/cpuset"
 )
@@ -24,6 +29,62 @@ import (
 func (p *policy) validateCpuClasses() error {
 	// currently cfgapi.Config.Validate() does enough validation for us.
 	return nil
+}
+
+// claimMayUseClass tells whether a DRA claim may use the CPU class. A class
+// for HP cores needs room for HP cores. Claims do not count that room. A class
+// with pctPriority high is for HP cores. A class with sstClosID can be for HP
+// cores too. The CLOS settings decide that at run time. Uncore frequencies and
+// turbo priority act on a whole package or die. A claim with them would change
+// the CPUs of other workloads. The API server refuses a name longer than 64
+// bytes in the cpuClasses attribute. The Helm chart's deviceclass.yaml has the
+// same test. Change both together.
+func claimMayUseClass(cc *cfgapi.CPUClass) bool {
+	return cc.PctPriority != "high" && cc.SstClosID == nil &&
+		cc.UncoreMinFreq == 0 && cc.UncoreMaxFreq == 0 && cc.TurboPriority == 0 &&
+		len(cc.Name) <= resourceapi.DeviceAttributeMaxValueLength
+}
+
+// checkClaimClass returns an error if a DRA claim may not use the CPU class
+// in the configuration in opt.
+func (p *policy) checkClaimClass(name string) error {
+	if len(opt.CPUClasses) == 0 {
+		return fmt.Errorf("CPU class %q: the node has no CPU classes", name)
+	}
+	i := slices.IndexFunc(opt.CPUClasses, func(cc *cfgapi.CPUClass) bool { return cc.Name == name })
+	if i < 0 {
+		return fmt.Errorf("unknown CPU class %q", name)
+	}
+	if !claimMayUseClass(opt.CPUClasses[i]) {
+		return fmt.Errorf("a claim may not use CPU class %q: it has HP cores, sstClosID, uncore frequencies, turbo priority or a name longer than %d bytes",
+			name, resourceapi.DeviceAttributeMaxValueLength)
+	}
+	return nil
+}
+
+// checkHeldClasses returns an error if a DRA claim holds a CPU class that a
+// claim may not use in the configuration in opt.
+func (p *policy) checkHeldClasses(claims map[string]*claim) error {
+	for _, uid := range slices.Sorted(maps.Keys(claims)) {
+		for _, class := range claims[uid].classes {
+			if class == "" {
+				continue
+			}
+			if err := p.checkClaimClass(class); err != nil {
+				return policyError("DRA claim %s holds a CPU class: %w", uid, err)
+			}
+		}
+	}
+	return nil
+}
+
+// claimDefaultClass returns the CPU class of a DRA claim result without a
+// class. It is defaultExclusiveCPUClass, or "" if a claim may not use it.
+func (p *policy) claimDefaultClass() string {
+	if opt.DefaultExclusiveCpuClass == "" || p.checkClaimClass(opt.DefaultExclusiveCpuClass) != nil {
+		return ""
+	}
+	return opt.DefaultExclusiveCpuClass
 }
 
 func (p *policy) setReservedPoolCpuClass() {

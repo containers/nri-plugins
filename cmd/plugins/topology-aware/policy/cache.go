@@ -78,11 +78,15 @@ func (p *policy) restoreAllocations(allocations *allocations) error {
 // pool is gone or whose CPUs we cannot grant any more moves to other CPUs of
 // the same devices. A claim keeps the memory nodes it had. It fails if a
 // device has too few CPUs for a claim. It also fails if the nodes of a claim
-// have too little memory for it.
+// have too little memory for it. It fails if a claim may not use its CPU class
+// any more.
 func (p *policy) restoreClaims() error {
 	saved := p.newAllocations()
 	if !p.cache.GetPolicyEntry(keyAllocations, &saved) {
 		return nil
+	}
+	if err := p.checkHeldClasses(saved.claims); err != nil {
+		return err
 	}
 
 	// Only the claims are restored. Sync() allocates every running
@@ -129,7 +133,8 @@ func (p *policy) reinstateClaims(claims map[string]*claim) error {
 	return nil
 }
 
-// reinstateClaim restores a claim grant.
+// reinstateClaim restores a claim grant and sets the claim's CPU classes on its
+// CPUs.
 func (p *policy) reinstateClaim(uid string, c *claim) error {
 	// A reserved CPU can also be isolated, and Reserve() would then take it
 	// for the isolated part of the claim.
@@ -141,6 +146,8 @@ func (p *policy) reinstateClaim(uid string, c *claim) error {
 		return policyError("failed to reinstate DRA claim %s: %w", uid, err)
 	}
 	p.allocations.claims[uid] = c
+	// initialize has reset every CPU's class.
+	p.useClaimClasses(uid, c)
 	return nil
 }
 
@@ -240,6 +247,8 @@ type cachedGrant struct {
 	Memory []claimMemory `json:",omitempty"`
 	// MemoryPolicies are the memory policies of the claim results.
 	MemoryPolicies []*cfgapi.MemoryPolicy `json:",omitempty"`
+	// CPUClasses are the claim results' CPU classes.
+	CPUClasses []string `json:",omitempty"`
 }
 
 func newCachedGrant(cg Grant) *cachedGrant {
@@ -323,6 +332,7 @@ func (a *allocations) MarshalJSON() ([]byte, error) {
 		ccg.Devices = c.devices
 		ccg.Memory = c.memory
 		ccg.MemoryPolicies = c.mpols
+		ccg.CPUClasses = c.classes
 		cgrants[keyClaimPrefix+uid] = ccg
 	}
 
@@ -356,7 +366,7 @@ func (a *allocations) UnmarshalJSON(data []byte) error {
 			a.grants[id] = g
 			continue
 		}
-		c := &claim{Grant: g, memory: ccg.Memory, mpols: ccg.MemoryPolicies}
+		c := &claim{Grant: g, memory: ccg.Memory, mpols: ccg.MemoryPolicies, classes: ccg.CPUClasses}
 		for _, value := range ccg.Results {
 			cpus, err := cpuset.Parse(value)
 			if err != nil {

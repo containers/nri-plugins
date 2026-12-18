@@ -9,4 +9,43 @@ spec:
   selectors:
     - cel:
         expression: device.driver == "topology-aware.nri.io"
+{{- /* A frequency is set if it is symbolic or has a digit other than 0. The policy reads "0", "0GHz" and "" as unset. */}}
+{{- $freqSet := "(?i)[1-9]|min|base|turbo" }}
+{{- range .Values.config.cpuClasses }}
+{{- /* A claim may not use a class with HP cores, sstClosID, uncore frequencies, turbo priority
+       or a name longer than 64 bytes. claimMayUseClass() in the topology-aware policy has the
+       same test. Change both together. */}}
+{{- if not (or (eq (toString .pctPriority) "high")
+               (not (kindIs "invalid" .sstClosID))
+               (regexMatch $freqSet (toString .uncoreMinFreq))
+               (regexMatch $freqSet (toString .uncoreMaxFreq))
+               .turboPriority
+               (gt (len (toString .name)) 64)) }}
+{{- $name := printf "%s.topology-aware.nri.io" .name }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $name) }}
+{{- fail (printf "CPU class %q does not fit in the DeviceClass name %q" .name $name) }}
+{{- end }}
+---
+apiVersion: resource.k8s.io/v1
+kind: DeviceClass
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "nri-plugin.labels" $ | nindent 4 }}
+spec:
+  selectors:
+    - cel:
+        expression: >-
+          device.driver == "topology-aware.nri.io" &&
+          "cpuClasses" in device.attributes["topology-aware.nri.io"] &&
+          {{ .name | quote }} in device.attributes["topology-aware.nri.io"].cpuClasses
+  config:
+    - opaque:
+        driver: topology-aware.nri.io
+        parameters:
+          apiVersion: config.nri/v1alpha1
+          kind: TopologyAwareClaimConfig
+          cpuClass: {{ .name | quote }}
+{{- end }}
+{{- end }}
 {{- end }}

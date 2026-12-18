@@ -105,6 +105,9 @@ const (
 	draAttrLevel resourceapi.QualifiedName = "level"
 	// draAttrNumCPUs is the number of CPUs of a device, used or not.
 	draAttrNumCPUs resourceapi.QualifiedName = "numCPUs"
+	// draAttrCPUClasses lists the CPU classes a claim may use. The name has
+	// no domain. It is in the domain of our driver.
+	draAttrCPUClasses resourceapi.QualifiedName = "cpuClasses"
 	// The levels of our devices.
 	draLevelMachine  = "machine"
 	draLevelSocket   = "socket"
@@ -119,15 +122,17 @@ var draDriverName = dra.DriverName(PolicyName)
 
 // claim is a DRA claim we allocated. It has a grant with all of its CPUs. For
 // each allocation result, in result order, it has the CPUs, the device, the
-// memory and the memory policy. memory is nil if no result is on a memory
-// device. mpols is nil if no result has a memory policy. moves are the claims
-// allocating it moved to other CPUs, by UID. They are not saved.
+// memory, the memory policy and the CPU class. memory is nil if no result is
+// on a memory device. mpols is nil if no result has a memory policy. classes
+// is nil if no result has a CPU class. moves are the claims allocating it
+// moved to other CPUs, by UID. They are not saved.
 type claim struct {
 	Grant
 	results []cpuset.CPUSet
 	devices []string
 	memory  []claimMemory
 	mpols   []*cfgapi.MemoryPolicy
+	classes []string
 	moves   map[string]claimMove
 }
 
@@ -390,6 +395,9 @@ func (p *policy) draCPUDevice(group draCPUGroup) (resourceapi.Device, bool) {
 	})
 	attrs[draAttrSMTEnabled] = resourceapi.DeviceAttribute{BoolValue: ptr.To(p.sys.MaxThreadCount() > 1)}
 	attrs[draAttrNumCPUs] = resourceapi.DeviceAttribute{IntValue: ptr.To(int64(cpus.Size()))}
+	if classes := draCPUClasses(); len(classes) > 0 && p.options.Owner.DRAListAttributesSupported() {
+		attrs[draAttrCPUClasses] = resourceapi.DeviceAttribute{StringValues: classes}
+	}
 
 	return resourceapi.Device{
 		Name:                     group.name,
@@ -407,6 +415,18 @@ func (p *policy) draCPUDevice(group draCPUGroup) (resourceapi.Device, bool) {
 			},
 		},
 	}, true
+}
+
+// draCPUClasses returns the sorted names of the classes that a claim may use.
+func draCPUClasses() []string {
+	var names []string
+	for _, cc := range opt.CPUClasses {
+		if claimMayUseClass(cc) {
+			names = append(names, cc.Name)
+		}
+	}
+	slices.Sort(names)
+	return names
 }
 
 // draMemDevice returns the device of the memory group, or false if the
@@ -540,13 +560,19 @@ func (p *policy) AllocateClaim(
 	results []resourceapi.DeviceRequestAllocationResult,
 ) ([]specs.ContainerEdits, error) {
 	uid := string(claim.UID)
+	defer p.commitCpuClasses("DRA claim " + uid)
 
 	c, ok := p.allocations.claims[uid]
 	reqs, err := p.draRequests(results, c)
 	if err != nil {
 		return nil, fmt.Errorf("claim %s: %w", uid, err)
 	}
-	mpols, err := p.claimMemoryPolicies(results, dra.ClaimConfigs(claim, draDriverName))
+	configs := dra.ClaimConfigs(claim, draDriverName)
+	mpols, err := p.claimMemoryPolicies(results, configs)
+	if err != nil {
+		return nil, fmt.Errorf("claim %s: %w", uid, err)
+	}
+	classes, err := p.claimCPUClasses(reqs, results, configs)
 	if err != nil {
 		return nil, fmt.Errorf("claim %s: %w", uid, err)
 	}
@@ -562,7 +588,9 @@ func (p *policy) AllocateClaim(
 			return nil, fmt.Errorf("claim %s: %w", uid, err)
 		}
 		c.mpols = mpols
+		c.classes = classes
 		p.allocations.claims[uid] = c
+		p.useClaimClasses(uid, c)
 		p.repinHolders(slices.Sorted(maps.Keys(c.moves)))
 		p.saveAllocations()
 		// Shared containers running on the claimed CPUs move off them.
@@ -575,6 +603,9 @@ func (p *policy) AllocateClaim(
 	// The claim's configs do not change after it is allocated.
 	if !slices.EqualFunc(c.mpols, mpols, sameMemoryPolicy) {
 		return nil, fmt.Errorf("claim %s holds memory policies %v, but its configs give %v", uid, c.mpols, mpols)
+	}
+	if !slices.Equal(c.classes, classes) {
+		return nil, fmt.Errorf("claim %s holds CPU classes %q, but its configs give %q", uid, c.classes, classes)
 	}
 
 	// Containers find their CPUs in the resources we export to them.
@@ -612,11 +643,13 @@ func (p *policy) ReleaseClaim(uid types.UID, undo bool) error {
 	if !ok {
 		return nil
 	}
+	defer p.commitCpuClasses("DRA claim " + string(uid))
 
 	// The kubelet unprepares a claim only after all of its containers have
 	// stopped, and their grants went with them, so no grant holds the
 	// claim's CPUs by now.
 	c.Release()
+	p.resetCpuClass("DRA claim "+string(uid), c.cpus())
 	p.releaseClaimMemory(string(uid), c)
 	delete(p.allocations.claims, string(uid))
 	if undo {
@@ -773,6 +806,17 @@ func (p *policy) claimMemoryPolicies(results []resourceapi.DeviceRequestAllocati
 		if cfg.MemoryPolicy == nil {
 			continue
 		}
+		var applies []int
+		for j, r := range results {
+			if configApplies(config.Requests, r.Request) {
+				applies = append(applies, j)
+			}
+		}
+		// A config may name a subrequest that the scheduler did not pick. We
+		// skip such a config because its nodes may not be on this host.
+		if len(applies) == 0 {
+			continue
+		}
 		mpol, err := cfg.MemoryPolicy.ToMemoryPolicy()
 		if err != nil {
 			return nil, fmt.Errorf("config %d: %w", i, err)
@@ -800,10 +844,7 @@ func (p *policy) claimMemoryPolicies(results []resourceapi.DeviceRequestAllocati
 		}
 		slices.Sort(mpol.Flags)
 		mpol.Flags = slices.Compact(mpol.Flags)
-		for j, r := range results {
-			if !configApplies(config.Requests, r.Request) {
-				continue
-			}
+		for _, j := range applies {
 			if mpols == nil {
 				mpols = make([]*cfgapi.MemoryPolicy, len(results))
 			}
@@ -811,6 +852,66 @@ func (p *policy) claimMemoryPolicies(results []resourceapi.DeviceRequestAllocati
 		}
 	}
 	return mpols, nil
+}
+
+// claimCPUClasses returns each claim result's CPU class, or nil if no result
+// has a class. It fails if two configs give a result different classes. The
+// scheduler picks the devices for the class a device class names. So a claim
+// config must not change that class.
+func (p *policy) claimCPUClasses(reqs []draRequest, results []resourceapi.DeviceRequestAllocationResult,
+	configs []resourceapi.DeviceAllocationConfiguration) ([]string, error) {
+	var classes []string
+	for i, config := range configs {
+		cfg, err := decodeClaimConfig(config.Opaque.Parameters.Raw)
+		if err != nil {
+			return nil, fmt.Errorf("config %d: %w", i, err)
+		}
+		if cfg.CPUClass == "" {
+			continue
+		}
+		for j, r := range results {
+			if !configApplies(config.Requests, r.Request) {
+				continue
+			}
+			if reqs[j].memory != nil {
+				return nil, fmt.Errorf("config %d: CPU class %q for result %d on memory device %s",
+					i, cfg.CPUClass, j, r.Device)
+			}
+			if err := p.checkClaimClass(cfg.CPUClass); err != nil {
+				return nil, fmt.Errorf("config %d: %w", i, err)
+			}
+			if classes == nil {
+				classes = make([]string, len(results))
+			}
+			if classes[j] != "" && classes[j] != cfg.CPUClass {
+				return nil, fmt.Errorf("config %d: CPU class %q for result %d, but an earlier config gives %q",
+					i, cfg.CPUClass, j, classes[j])
+			}
+			classes[j] = cfg.CPUClass
+		}
+	}
+	return classes, nil
+}
+
+// useClaimClasses sets each claim result's CPU class on the result's CPUs.
+// A result without a class gets the default class of claims.
+func (p *policy) useClaimClasses(uid string, c *claim) {
+	if p.cpuClasses == nil {
+		return
+	}
+	defaultClass := p.claimDefaultClass()
+	for i, cpus := range c.results {
+		class := defaultClass
+		if c.classes != nil && c.classes[i] != "" {
+			class = c.classes[i]
+		}
+		if class == "" || cpus.IsEmpty() {
+			continue
+		}
+		if err := p.cpuClasses.UseClass(class, cpus); err != nil {
+			log.Errorf("DRA claim %s: failed to set CPU class %q on CPUs %s: %v", uid, class, cpus, err)
+		}
+	}
 }
 
 // sameMemoryPolicy tells whether two memory policies are the same. Two nil
@@ -1057,7 +1158,7 @@ func (p *policy) moveClaimsOff(box, target cpuset.CPUSet, n int, taken cpuset.CP
 			c = p.allocations.claims[uid]
 			// The claim keeps its own moves, which a failed prepare still undoes.
 			next := &claim{results: slices.Clone(c.results), devices: c.devices, memory: c.memory, mpols: c.mpols,
-				moves: c.moves}
+				classes: c.classes, moves: c.moves}
 			next.results[i] = c.results[i].Difference(give).Union(replace)
 			if p.swapClaim(uid, c, next) {
 				if _, ok := moved[uid]; !ok {
@@ -1121,7 +1222,8 @@ func (p *policy) swapClaim(uid string, c, next *claim) bool {
 
 // swapClaims replaces the claims by the ones in next, with the CPUs those
 // hold, and tells whether it did. It keeps all claims if one of next cannot
-// have its CPUs.
+// have its CPUs. The CPUs the claims give up get the shared pool class. Each
+// claim's new CPUs get the claim's classes.
 func (p *policy) swapClaims(next map[string]*claim) bool {
 	uids := slices.Sorted(maps.Keys(next))
 	for _, uid := range uids {
@@ -1145,7 +1247,11 @@ func (p *policy) swapClaims(next map[string]*claim) bool {
 	}
 	for _, uid := range uids {
 		log.Infof("moved DRA claim %s from CPUs %s to %s", uid, p.allocations.claims[uid].ExclusiveCPUs(), next[uid].ExclusiveCPUs())
+		p.resetCpuClass("DRA claim "+uid, p.allocations.claims[uid].cpus())
+	}
+	for _, uid := range uids {
 		p.allocations.claims[uid] = next[uid]
+		p.useClaimClasses(uid, next[uid])
 	}
 	return true
 }
@@ -1208,7 +1314,9 @@ func (p *policy) moveClaim(uid string, c *claim, why error) error {
 	}
 	moved.memory = c.memory
 	moved.mpols = c.mpols
+	moved.classes = c.classes
 	p.allocations.claims[uid] = moved
+	p.useClaimClasses(uid, moved)
 	log.Warnf("%v, moved it from CPUs %s to %s", why, old, moved.ExclusiveCPUs())
 	return nil
 }

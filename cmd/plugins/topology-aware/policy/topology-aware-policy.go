@@ -120,7 +120,6 @@ func (p *policy) Setup(opts *policyapi.BackendOptions) error {
 	opt = cfg
 	defaultPrio = cfg.DefaultCPUPriority.Value()
 
-	defer p.commitCpuClasses("setup")
 	defer p.applyIrqAffinity("setup")
 
 	if err := p.initialize(); err != nil {
@@ -134,6 +133,11 @@ func (p *policy) Setup(opts *policyapi.BackendOptions) error {
 	if err := p.restoreClaims(); err != nil {
 		return policyError("failed to initialize %s policy: %w", PolicyName, err)
 	}
+
+	// Setup writes the CPU classes only when it succeeds. A failed setup
+	// would otherwise put the shared pool's class on the CPUs of running
+	// claims.
+	p.commitCpuClasses("setup")
 
 	log.Infof("***** default CPU priority is %s", defaultPrio)
 
@@ -537,6 +541,15 @@ func (p *policy) Reconfigure(newCfg any) error {
 	p.cfg = cfg
 	defaultPrio = cfg.DefaultCPUPriority.Value()
 
+	// The check goes before initialize(), which already sets up the CPU
+	// classes of the new configuration in the hardware.
+	if err := p.checkHeldClasses(allocations.claims); err != nil {
+		*p = savedPolicy
+		opt = p.cfg
+		defaultPrio = p.cfg.DefaultCPUPriority.Value()
+		return policyError("failed to reconfigure: %v", err)
+	}
+
 	defer p.commitCpuClasses("reconfigure")
 	defer p.applyIrqAffinity("reconfigure")
 
@@ -622,6 +635,15 @@ func (p *policy) initialize() error {
 
 		p.resetCpuClass("initialize", p.allowed)
 		p.setReservedPoolCpuClass()
+
+		owner := p.options.Owner
+		if owner.DRAEnabled() && !owner.DRAListAttributesSupported() && len(draCPUClasses()) > 0 {
+			log.Warnf("the API server does not accept DRA list attributes: claims for CPU classes cannot be scheduled on this node")
+		}
+		if owner.DRAEnabled() && opt.DefaultExclusiveCpuClass != "" && p.claimDefaultClass() == "" {
+			log.Infof("DRA claims do not get defaultExclusiveCPUClass %q: a claim may not use it",
+				opt.DefaultExclusiveCpuClass)
+		}
 	}
 
 	if _, err := irq.SetAllowedInterrupts(opt.ControllableInterrupts); err != nil {
@@ -783,6 +805,7 @@ func (c *claim) clone(clones map[*claim]*claim) *claim {
 		devices: slices.Clone(c.devices),
 		memory:  slices.Clone(c.memory),
 		mpols:   slices.Clone(c.mpols),
+		classes: slices.Clone(c.classes),
 	}
 	clones[c] = o
 	// A claim moved back may then move back the claims it moved.
