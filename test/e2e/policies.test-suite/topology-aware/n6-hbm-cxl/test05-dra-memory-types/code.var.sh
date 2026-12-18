@@ -42,7 +42,7 @@ type-selector() {
     # TYPE in SOCKET. The CPU devices of the socket have no memoryType. So
     # the expression first checks that the device has it.
     local attrs='device.attributes["topology-aware.nri.io"]'
-    echo "$attrs.level == \"socket\" && device.attributes[\"dra.cpu\"].socketID == $1 &&" \
+    echo "$attrs.level == \"socket\" && device.attributes[\"topology-aware.nri.io\"].socketID == $1 &&" \
         "\"memoryType\" in $attrs && $attrs.memoryType == \"$2\""
 }
 
@@ -90,7 +90,7 @@ got=$(for entry in $idle; do echo -n "${entry%=*} "; done)
 [ "${got% }" == "$names" ] ||
     error "memory devices are \"${got% }\", expected \"$names\""
 
-numa='"\(.attributes["level"].string)/\(.attributes["memoryType"].string)/\(.attributes["resource.kubernetes.io/numaNode"].int)/\(.attributes["dra.cpu/socketID"].int)"'
+numa='"\(.attributes["level"].string)/\(.attributes["memoryType"].string)/\(.attributes["resource.kubernetes.io/numaNode"].int)/\(.attributes["socketID"].int)"'
 types=(DRAM DRAM HBM HBM PMEM PMEM)
 for name in $names; do
     type=DRAM

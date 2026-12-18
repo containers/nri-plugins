@@ -82,22 +82,22 @@ for node in 0 1 2 3; do
         error "device $name has numaNode $numa, expected $node"
 
     # n4c16's topology is two packages of two NUMA nodes each.
-    socket=$(dra-device "$name" '.attributes["dra.cpu/socketID"].int')
+    socket=$(dra-device "$name" '.attributes["socketID"].int')
     expected_socket=$((node / 2))
     [ "$socket" == "$expected_socket" ] ||
         error "device $name has socketID $socket, expected $expected_socket"
 
-    smt=$(dra-device "$name" '.attributes["dra.cpu/smtEnabled"].bool')
+    smt=$(dra-device "$name" '.attributes["smtEnabled"].bool')
     [ "$smt" == "true" ] ||
         error "device $name has smtEnabled \"$smt\", expected true"
 
-    cpus=$(dra-device "$name" '.capacity["dra.cpu/cpu"].value')
+    cpus=$(dra-device "$name" '.capacity["cpu"].value')
     expected_cpus=4
     [ "$node" == "3" ] && expected_cpus=3
     [ "$cpus" == "$expected_cpus" ] ||
-        error "device $name has dra.cpu/cpu capacity \"$cpus\", expected $expected_cpus"
+        error "device $name has cpu capacity \"$cpus\", expected $expected_cpus"
 
-    policy=$(dra-device "$name" '.capacity["dra.cpu/cpu"].requestPolicy |
+    policy=$(dra-device "$name" '.capacity["cpu"].requestPolicy |
                              "\(.default)/\(.validRange.min)/\(.validRange.step)"')
     [ "$policy" == "1/1/1" ] ||
         error "device $name has request policy default/min/step $policy, expected 1/1/1"
@@ -109,8 +109,8 @@ for node in 0 1 2 3; do
     if $node_allocatable; then
         mapping=$(dra-device "$name" '.nodeAllocatableResources.cpu.mapping |
                                   "\(.capacityKey) x \(.capacityMultiplier)"')
-        [ "$mapping" == "dra.cpu/cpu x 1" ] ||
-            error "device $name maps nodeAllocatableResources.cpu to $mapping, expected dra.cpu/cpu x 1"
+        [ "$mapping" == "cpu x 1" ] ||
+            error "device $name maps nodeAllocatableResources.cpu to $mapping, expected cpu x 1"
     fi
 
     echo "$name: numaNode $numa, socketID $socket, smtEnabled $smt, $cpus CPUs"

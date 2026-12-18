@@ -46,7 +46,7 @@ spec:
       - exactly:
           capacity:
             requests:
-              dra.cpu/cpu: "%d"
+              cpu: "%d"
           deviceClassName: %s
           selectors:
           - cel:
@@ -302,7 +302,7 @@ spec:
       - exactly:
           capacity:
             requests:
-              dra.cpu/cpu: "1"
+              cpu: "1"
           deviceClassName: %[1]s
           selectors:
           - cel:

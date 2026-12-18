@@ -47,7 +47,7 @@ vm-command "kubectl get resourceslices -o yaml"
 node_allocatable=false
 k8s-feature-enabled DRANodeAllocatableResources && node_allocatable=true
 
-numa='"\(.attributes["level"].string)/\(.attributes["memoryType"].string)/\(.attributes["resource.kubernetes.io/numaNode"].int)/\(.attributes["dra.cpu/socketID"].int)"'
+numa='"\(.attributes["level"].string)/\(.attributes["memoryType"].string)/\(.attributes["resource.kubernetes.io/numaNode"].int)/\(.attributes["socketID"].int)"'
 for name in memdevnuma000 memdevnuma001 memdevnuma002 memdevnuma003 memdevsocket000 memdevsocket001 memdevmachine; do
     got=$(dra-device "$name" "$numa")
     case $name in
@@ -103,7 +103,7 @@ node2=$(capacity "$idle" memdevnuma002)
 node3=$(capacity "$idle" memdevnuma003)
 socket1=$(capacity "$idle" memdevsocket001)
 size=$(( (node2 > node3 ? node2 : node3) + (256 << 20) ))
-memory-claim pod1 'device.attributes["topology-aware.nri.io"].level == "socket" && device.attributes["dra.cpu"].socketID == 1' "$((size >> 20))Mi"
+memory-claim pod1 'device.attributes["topology-aware.nri.io"].level == "socket" && device.attributes["topology-aware.nri.io"].socketID == 1' "$((size >> 20))Mi"
 [ "$(claimed-mems pod1)" == "2-3" ] ||
     error "pod1 got claimed memory nodes \"$(claimed-mems pod1)\", expected 2-3"
 [ "$(container-mems pod1 pod1c0)" == "2-3" ] ||

@@ -1502,7 +1502,7 @@ spec:
       - exactly:
           capacity:
             requests:
-              dra.cpu/cpu: "3"
+              cpu: "3"
           deviceClassName: topology-aware.nri.io
           selectors:
           - cel:
@@ -1564,7 +1564,7 @@ spec:
       - exactly:
           capacity:
             requests:
-              dra.cpu/cpu: "2"
+              cpu: "2"
           deviceClassName: topology-aware.nri.io
           selectors:
           - cel:
@@ -1594,7 +1594,7 @@ spec:
       - exactly:
           capacity:
             requests:
-              dra.cpu/cpu: "2"
+              cpu: "2"
           deviceClassName: topology-aware.nri.io
           selectors:
           - cel:
@@ -1623,7 +1623,7 @@ spec:
       - exactly:
           capacity:
             requests:
-              dra.cpu/cpu: "2"
+              cpu: "2"
           deviceClassName: topology-aware.nri.io
           selectors:
           - cel:
@@ -1655,7 +1655,7 @@ spec:
       - exactly:
           capacity:
             requests:
-              dra.cpu/cpu: "2"
+              cpu: "2"
           deviceClassName: topology-aware.nri.io
           selectors:
           - cel:
@@ -1687,7 +1687,7 @@ spec:
       - exactly:
           capacity:
             requests:
-              dra.cpu/cpu: "2"
+              cpu: "2"
           deviceClassName: topology-aware.nri.io
           selectors:
           - cel:
@@ -1719,7 +1719,7 @@ spec:
       - exactly:
           capacity:
             requests:
-              dra.cpu/cpu: "2"
+              cpu: "2"
           deviceClassName: topology-aware.nri.io
           selectors:
           - cel:
@@ -1750,7 +1750,7 @@ spec:
       - exactly:
           capacity:
             requests:
-              dra.cpu/cpu: "1"
+              cpu: "1"
           deviceClassName: topology-aware.nri.io
           selectors:
           - cel:
@@ -1760,7 +1760,7 @@ spec:
       - exactly:
           capacity:
             requests:
-              dra.cpu/cpu: "1"
+              cpu: "1"
           deviceClassName: topology-aware.nri.io
           selectors:
           - cel:

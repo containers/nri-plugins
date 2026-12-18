@@ -391,13 +391,13 @@ func TestDRADeviceShape(t *testing.T) {
 			Name:                     name,
 			AllowMultipleAllocations: ptr.To(true),
 			Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
-				"level":              {StringValue: ptr.To(level)},
-				"dra.cpu/socketID":   {IntValue: ptr.To(int64(0))},
-				"dra.cpu/smtEnabled": {BoolValue: ptr.To(true)},
-				"dra.cpu/numCPUs":    {IntValue: ptr.To(int64(2))},
+				"level":      {StringValue: ptr.To(level)},
+				"socketID":   {IntValue: ptr.To(int64(0))},
+				"smtEnabled": {BoolValue: ptr.To(true)},
+				"numCPUs":    {IntValue: ptr.To(int64(2))},
 			},
 			Capacity: map[resourceapi.QualifiedName]resourceapi.DeviceCapacity{
-				"dra.cpu/cpu": {
+				"cpu": {
 					Value: *resource.NewQuantity(2, resource.DecimalSI),
 					RequestPolicy: &resourceapi.CapacityRequestPolicy{
 						Default: one,
@@ -411,7 +411,7 @@ func TestDRADeviceShape(t *testing.T) {
 			NodeAllocatableResources: map[v1.ResourceName]resourceapi.NodeAllocatableResource{
 				v1.ResourceCPU: {
 					Mapping: &resourceapi.NodeAllocatableMapping{
-						CapacityKey:        ptr.To(resourceapi.QualifiedName("dra.cpu/cpu")),
+						CapacityKey:        ptr.To(resourceapi.QualifiedName("cpu")),
 						CapacityMultiplier: one,
 					},
 				},
@@ -422,7 +422,7 @@ func TestDRADeviceShape(t *testing.T) {
 	numa.Attributes[deviceattribute.StandardDeviceAttributeNUMANode] = resourceapi.DeviceAttribute{IntValue: ptr.To(int64(0))}
 	// The machine has two sockets, so its device has no IDs.
 	machine := device("cpudevmachine", "machine")
-	delete(machine.Attributes, "dra.cpu/socketID")
+	delete(machine.Attributes, "socketID")
 	expected := []resourceapi.Device{numa, device("cpudevsocket000", "socket"), machine}
 
 	if devices := draDevicesWith(owner.devices, draCapacityCPU); !apiequality.Semantic.DeepEqual(devices, expected) {
@@ -668,7 +668,7 @@ func TestDRAMemDeviceShape(t *testing.T) {
 		Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
 			"level":                           {StringValue: ptr.To("numanode")},
 			"memoryType":                      {StringValue: ptr.To("DRAM")},
-			"dra.cpu/socketID":                {IntValue: ptr.To(int64(0))},
+			"socketID":                        {IntValue: ptr.To(int64(0))},
 			"resource.kubernetes.io/numaNode": {IntValue: ptr.To(int64(0))},
 		},
 		Capacity: map[resourceapi.QualifiedName]resourceapi.DeviceCapacity{
@@ -1815,7 +1815,7 @@ func TestAllocateClaim(t *testing.T) {
 		{
 			name:    "no amount",
 			results: []resourceapi.DeviceRequestAllocationResult{draTestResult(0, "")},
-			wantErr: "consumed no dra.cpu/cpu",
+			wantErr: "consumed no cpu",
 		},
 		{
 			name:    "zero",

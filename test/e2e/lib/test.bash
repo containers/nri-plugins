@@ -953,7 +953,7 @@ dra-devices() { # script API
     # of many devices costs a single round trip to the VM.
     #
     # Example: print the capacity of the first device:
-    #   dra-devices | jq -r '.[0].capacity["dra.cpu/cpu"].value'
+    #   dra-devices | jq -r '.[0].capacity["cpu"].value'
     vm-command-q "kubectl get resourceslices -o json |
                       jq '[.items[] | select(.spec.driver == \"${1:-$POLICY.nri.io}\") |
                            .spec.devices[]]'"
@@ -969,7 +969,7 @@ dra-device() { # script API
     # A test which checks many fields of many devices fetches them once into
     # $devices, so that all the checks cost a single round trip to the VM:
     #     devices=$(dra-devices)
-    #     socket=$(dra-device cpudevnuma000 '.attributes["dra.cpu/socketID"].int')
+    #     socket=$(dra-device cpudevnuma000 '.attributes["socketID"].int')
     local name=$1 expr=$2 json=${3:-${devices:-$(dra-devices)}}
 
     jq -r --arg name "$name" '.[] | select(.name == $name) | '"$expr" <<< "$json"

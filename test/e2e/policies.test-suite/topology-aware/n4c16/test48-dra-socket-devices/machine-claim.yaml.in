@@ -14,4 +14,4 @@ spec:
               expression: device.attributes[\"topology-aware.nri.io\"].level == \"machine\"
           capacity:
             requests:
-              dra.cpu/cpu: '${CPUS}'
+              cpu: '${CPUS}'
