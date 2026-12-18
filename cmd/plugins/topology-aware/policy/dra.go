@@ -806,6 +806,17 @@ func (p *policy) claimMemoryPolicies(results []resourceapi.DeviceRequestAllocati
 		if cfg.MemoryPolicy == nil {
 			continue
 		}
+		var applies []int
+		for j, r := range results {
+			if configApplies(config.Requests, r.Request) {
+				applies = append(applies, j)
+			}
+		}
+		// A config may name a subrequest that the scheduler did not pick. We
+		// skip such a config because its nodes may not be on this host.
+		if len(applies) == 0 {
+			continue
+		}
 		mpol, err := cfg.MemoryPolicy.ToMemoryPolicy()
 		if err != nil {
 			return nil, fmt.Errorf("config %d: %w", i, err)
@@ -833,10 +844,7 @@ func (p *policy) claimMemoryPolicies(results []resourceapi.DeviceRequestAllocati
 		}
 		slices.Sort(mpol.Flags)
 		mpol.Flags = slices.Compact(mpol.Flags)
-		for j, r := range results {
-			if !configApplies(config.Requests, r.Request) {
-				continue
-			}
+		for _, j := range applies {
 			if mpols == nil {
 				mpols = make([]*cfgapi.MemoryPolicy, len(results))
 			}
