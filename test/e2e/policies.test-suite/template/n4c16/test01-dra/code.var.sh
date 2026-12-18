@@ -31,7 +31,7 @@ wait-dra-devices
 k8s-feature-enabled DRAConsumableCapacity ||
     { cleanup; skip-test "DRAConsumableCapacity is not enabled"; }
 
-capacity=$(dra-devices | jq -r '.[0].capacity["dra.cpu/cpu"].value')
+capacity=$(dra-devices | jq -r '.[0].capacity["cpu"].value')
 [ "$capacity" == "4" ] ||
     error "the device has a capacity of \"$capacity\" CPUs, expected 4"
 

@@ -42,7 +42,7 @@ const (
 	// draDevice is the one device we publish.
 	draDevice = "cpus"
 	// draCapacity is the capacity of that device: the number of CPUs.
-	draCapacity resourceapi.QualifiedName = "dra.cpu/cpu"
+	draCapacity resourceapi.QualifiedName = "cpu"
 	// keyClaims is the cache entry claimed CPUs are kept in.
 	keyClaims = "claims"
 )

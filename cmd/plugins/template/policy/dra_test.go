@@ -218,16 +218,15 @@ func TestAllocateClaim(t *testing.T) {
 	}
 }
 
-// TestAllocateClaimQualified checks that only a result naming our capacity
-// in full is read: the same name under another domain, or under none, which
-// would be our driver's domain, is not.
-func TestAllocateClaimQualified(t *testing.T) {
+// TestAllocateClaimCapacityName checks that the policy reads a result only
+// under the capacity name it publishes. The same name with a domain fails.
+func TestAllocateClaimCapacityName(t *testing.T) {
 	p := testPolicy(t, t.TempDir(), testConfig("", "750m"))
 
 	for name, want := range map[resourceapi.QualifiedName]bool{
-		"dra.cpu/cpu":         true,
+		"cpu":                 true,
 		"template.nri.io/cpu": false,
-		"cpu":                 false,
+		"dra.cpu/cpu":         false,
 	} {
 		claim, results := testClaim(types.UID(name), "")
 		results[0].ConsumedCapacity = map[resourceapi.QualifiedName]resource.Quantity{

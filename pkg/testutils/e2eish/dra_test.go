@@ -61,7 +61,7 @@ func draTestTemplate(name string, cpus int, nodes map[string]int) *resourceapi.R
 					DeviceClassName: draTestDriver,
 					Capacity: &resourceapi.CapacityRequirements{
 						Requests: map[resourceapi.QualifiedName]resource.Quantity{
-							"dra.cpu/cpu": *resource.NewQuantity(int64(cpus), resource.DecimalSI),
+							"cpu": *resource.NewQuantity(int64(cpus), resource.DecimalSI),
 						},
 					},
 					Selectors: []resourceapi.DeviceSelector{{
@@ -89,7 +89,7 @@ func draTestDevices(nodes, cpus int) []resourceapi.Device {
 				"resource.kubernetes.io/numaNode": {IntValue: ptr.To(int64(id))},
 			},
 			Capacity: map[resourceapi.QualifiedName]resourceapi.DeviceCapacity{
-				"dra.cpu/cpu": {
+				"cpu": {
 					Value: *resource.NewQuantity(int64(cpus), resource.DecimalSI),
 					RequestPolicy: &resourceapi.CapacityRequestPolicy{
 						Default:    one,
@@ -178,7 +178,7 @@ func TestDRAAllocateSelectsNode(t *testing.T) {
 	results := d.results(claims[0].claim)
 	require.Len(t, results, 1, "one result for the one request")
 	require.Equal(t, "cpudevnuma002", results[0].Device, "the device of the node the selector names")
-	cpus := results[0].ConsumedCapacity["dra.cpu/cpu"]
+	cpus := results[0].ConsumedCapacity["cpu"]
 	require.Equal(t, "2", cpus.String())
 }
 
