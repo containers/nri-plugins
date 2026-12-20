@@ -208,8 +208,9 @@ func allowedInterrupts(allow []string) ([]*Irq, error) {
 
 // ValidateAllowedReferencedInterrupts takes a set of user interrupt glob
 // patterns and validates them against the denied set of HW IRQs, as defined
-// by the given allow patterns. Returns denied IRQs referenced by any pattern,
-// with denied reference details in errors.
+// by the given allow patterns. A pattern may also be an IRQ number. Returns
+// denied IRQs referenced by any pattern, with denied reference details in
+// errors.
 func ValidateAllowedReferencedInterrupts(references []string, allow []string) ([]*Irq, error) {
 	var (
 		errs          []error
@@ -220,7 +221,7 @@ func ValidateAllowedReferencedInterrupts(references []string, allow []string) ([
 			}
 
 			for _, p := range references {
-				if ok, _ := path.Match(p, irq.description); ok {
+				if irq.Match(p) {
 					denied = append(denied, irq)
 					errs = append(errs,
 						fmt.Errorf("%w: irq %d (%s) denied but matched by user pattern %q",
@@ -241,8 +242,9 @@ func ValidateAllowedReferencedInterrupts(references []string, allow []string) ([
 
 // ValidateReferencedInterrupts takes a set of user interrupt glob
 // patterns and validates them against the denied set of HW IRQs,
-// as defined by the currently set allowed patterns. Returns denied IRQs
-// referenced by any pattern, with denied reference details in errors.
+// as defined by the currently set allowed patterns. A pattern may also be
+// an IRQ number. Returns denied IRQs referenced by any pattern, with denied
+// reference details in errors.
 func ValidateReferencedInterrupts(references []string) ([]*Irq, error) {
 	denied, err := ValidateAllowedReferencedInterrupts(references, allowed)
 	return denied, err
