@@ -163,5 +163,3 @@ wait-mem-capacities "$idle"
 vm-command "kubectl get resourceslices -o yaml" || :
 
 cleanup
-
-echo "OK: nodes without CPUs in the socket of their closest DRAM node, memory devices for each memory type in each socket and the machine, HBM and PMEM claims on the claimed nodes, and claims kept across a restart"

@@ -46,9 +46,3 @@ for name in $names; do
 done
 
 cleanup
-
-if [ "$list_attributes_supported" == true ]; then
-    echo "OK: every DRA device lists the PCIe roots of its socket: $roots"
-else
-    echo "OK: without list attribute support the devices are published without PCIe roots"
-fi

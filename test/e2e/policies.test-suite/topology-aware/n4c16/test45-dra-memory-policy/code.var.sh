@@ -55,5 +55,3 @@ retry-until --timeout 60 --message "the events of pod1 to report its bad memory 
 vm-command "kubectl get events --field-selector involvedObject.name=pod1"
 
 cleanup
-
-echo "OK: claim configs set the memory policy of the containers holding the claim, with the nodes of the requests each holds, and a bad memory policy failed to prepare"

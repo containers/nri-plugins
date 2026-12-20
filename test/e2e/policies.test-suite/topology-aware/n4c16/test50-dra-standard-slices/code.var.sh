@@ -314,4 +314,3 @@ done
 
 [ "$differences" == 0 ] ||
     error "$differences differences of the reference devices from ours"
-echo "OK: our devices match the devices of tag $std_run_tag of commit $std_commit by NUMA node and by socket"

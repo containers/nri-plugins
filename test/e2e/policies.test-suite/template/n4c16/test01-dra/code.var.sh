@@ -80,5 +80,3 @@ check-cpus pod4 "8"
 vm-command "kubectl get deviceclasses,resourceslices,resourceclaims -o yaml" || :
 
 cleanup
-
-echo "OK: the template policy gave each claim CPUs of its own, across a restart, even one which no longer allowed them"
