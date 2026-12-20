@@ -175,3 +175,42 @@ func TestAffinityReadWrite(t *testing.T) {
 		t.Errorf("SetAffinityCpus(empty) should fail")
 	}
 }
+
+func TestValidateAllowedReferencedInterrupts(t *testing.T) {
+	dir := t.TempDir()
+	SetProcRoot(dir)
+	if err := os.Mkdir(filepath.Join(dir, "proc"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "proc", "interrupts"), []byte(sampleInterrupts), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	allow := []string{"*i8042*"}
+	for _, tc := range []struct {
+		name   string
+		ref    string
+		denied int
+	}{
+		{"allowed pattern", "*i8042*", 0},
+		{"allowed number", "1", 0},
+		{"denied pattern", "*acpi*", 9},
+		{"denied number", "9", 9},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			denied, err := ValidateAllowedReferencedInterrupts([]string{tc.ref}, allow)
+			if tc.denied == 0 {
+				if err != nil || len(denied) != 0 {
+					t.Fatalf("got denied IRQs %v, error %v, expected none", denied, err)
+				}
+				return
+			}
+			if !errors.Is(err, ErrDeniedInterrupt) {
+				t.Fatalf("got error %v, expected %v", err, ErrDeniedInterrupt)
+			}
+			if len(denied) != 1 || denied[0].Num() != tc.denied {
+				t.Fatalf("got denied IRQs %v, expected IRQ %d", denied, tc.denied)
+			}
+		})
+	}
+}
