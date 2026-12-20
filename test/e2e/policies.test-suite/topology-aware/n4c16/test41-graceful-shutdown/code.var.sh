@@ -41,5 +41,3 @@ exit_code=$(plugin-container-status lastState.terminated.exitCode)
     error "the signalled plugin exited with $exit_code instead of 0"
 
 cleanup
-
-echo "OK: the signalled plugin shut down in an orderly manner"

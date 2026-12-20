@@ -165,5 +165,3 @@ wait-mem-capacities "$idle"
 vm-command "kubectl get resourceslices -o yaml" || :
 
 cleanup
-
-echo "OK: memory devices per NUMA node, socket and machine, a NUMA claim on its node, a socket claim on both nodes of the socket, a claim with CPUs and memory in one socket, capacities that follow the claims, and claims kept across a restart"

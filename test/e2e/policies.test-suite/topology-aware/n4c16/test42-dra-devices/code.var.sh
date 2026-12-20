@@ -296,5 +296,3 @@ verify "cpuset('$(dra-claimed-cpus pod10)') == cpuset('$cpus9')" \
 vm-command "kubectl get deviceclasses,resourceslices,resourceclaims -o yaml" || :
 
 cleanup
-
-echo "OK: the topology-aware policy published one DRA device per NUMA node, gave each claim CPUs of its own, and pinned containers to their claim's CPUs, or to those of the requests they named, and to the memory of its node, exported the claimed CPUs to the containers, the NRT CR followed the claims, the claims kept their CPUs across a restart, a restart which reserved a claimed CPU moved the claim, and one which left a node too few CPUs for a claim failed until the configuration was reverted"

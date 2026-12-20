@@ -36,5 +36,3 @@ restore_cache
 trap - EXIT
 
 helm-terminate
-
-echo "OK: nri-resource-policy properly rejected symlinked cache"

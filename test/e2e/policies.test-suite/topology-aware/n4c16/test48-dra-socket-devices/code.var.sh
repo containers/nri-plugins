@@ -238,4 +238,3 @@ for pod in pod8 pod9; do
 done
 
 cleanup
-echo "OK: socket devices next to the NUMA devices, socket claims within their socket, a 3-CPU claim on NUMA node $node2, a socket claim moved to NUMA node $other, a machine claim on both sockets, a machine claim moved out of the way of a moving socket claim"

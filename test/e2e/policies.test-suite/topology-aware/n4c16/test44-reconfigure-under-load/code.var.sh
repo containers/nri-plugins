@@ -86,5 +86,3 @@ if [ "$restarts" != "0" ]; then
 fi
 
 cleanup
-
-echo "OK: the plugin survived $reconfig_count configuration updates under load"
