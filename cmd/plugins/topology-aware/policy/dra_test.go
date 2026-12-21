@@ -5608,6 +5608,31 @@ func TestRestartIrqAffinityKeepsContainers(t *testing.T) {
 	}
 }
 
+// Test that a reconfiguration keeps the IRQ affinity of a running container.
+// The container claims IRQ 24.
+func TestReconfigureIrqAffinityKeepsContainers(t *testing.T) {
+	p, root := draTestIrqPolicy(t)
+	ctr := draTestContainer("ctr", v1.PodQOSGuaranteed, "1")
+	ctr.pod = &mockPod{
+		returnValueFotGetQOSClass: v1.PodQOSGuaranteed,
+		annotations:               map[string]string{keyIrqAffinity: `claim: ["*eth0*"]`},
+	}
+	if err := p.AllocateResources(ctr); err != nil {
+		t.Fatalf("failed to allocate container: %v", err)
+	}
+
+	if err := p.Reconfigure(draTestConfig("cpuset:0-13,15", "cpuset:15")); err != nil {
+		t.Fatalf("failed to reconfigure policy: %v", err)
+	}
+	grant, _ := p.allocations.getGrant("ctr")
+	if grant.IrqAffinity() == nil {
+		t.Fatalf("container lost its IRQ affinity in the reconfiguration")
+	}
+	if got, expected := draTestIrqAffinityOf(t, root, 24), grant.ExclusiveCPUs().String(); got != expected {
+		t.Errorf("IRQ 24 has affinity %s after a reconfiguration, expected %s", got, expected)
+	}
+}
+
 // Test that a reconfiguration writes the IRQ affinity for the CPUs the policy
 // may use after it, also when no claim has an IRQ affinity any more. It writes
 // no IRQ affinity if no claim ever had one.
