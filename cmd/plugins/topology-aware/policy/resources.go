@@ -1447,6 +1447,7 @@ func (cg *grant) Clone() Grant {
 		claimed:     cg.ClaimedCPUs(),
 		claimedMems: cg.ClaimedMems(),
 		mpol:        cg.ClaimedMemoryPolicy(),
+		irqs:        cg.IrqAffinity(),
 	}
 }
 
