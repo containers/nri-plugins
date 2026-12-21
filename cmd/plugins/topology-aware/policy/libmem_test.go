@@ -29,6 +29,7 @@ func setupTestPolicy(t *testing.T) *policy {
 	if err := p.Setup(&policyapi.BackendOptions{
 		Cache:  &mockCache{},
 		System: testServerSystem(t),
+		Owner:  &draTestOwner{},
 		Config: &cfgapi.Config{
 			ReservedResources: cfgapi.Constraints{cfgapi.CPU: "750m"},
 		},

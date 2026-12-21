@@ -24,6 +24,7 @@ import (
 
 	cfgapi "github.com/containers/nri-plugins/pkg/apis/config/v1alpha1/resmgr/policy/topologyaware"
 	"github.com/containers/nri-plugins/pkg/resmgr/cache"
+	"github.com/containers/nri-plugins/pkg/resmgr/cpuclass"
 	libmem "github.com/containers/nri-plugins/pkg/resmgr/lib/memory"
 	"github.com/containers/nri-plugins/pkg/utils/cpuset"
 )
@@ -42,6 +43,10 @@ func (p *policy) saveAllocations() {
 }
 
 func (p *policy) restoreAllocations(allocations *allocations) error {
+	if err := p.checkHeldHPDevices(allocations.claims); err != nil {
+		return err
+	}
+
 	savedAllocations := allocations.clone()
 	p.allocations = p.newAllocations()
 	// The count goes on from the old one, because a count from zero could end
@@ -61,6 +66,9 @@ func (p *policy) restoreAllocations(allocations *allocations) error {
 		p.saveAllocations()
 		return err
 	}
+	// The containers get their CPU classes below. So this is the HP room
+	// that the claims leave them.
+	rooms := p.hpRooms(cpuset.New(), cpuset.New())
 
 	//
 	// Try to reinstate all grants with the exact same resource assignments
@@ -80,21 +88,34 @@ func (p *policy) restoreAllocations(allocations *allocations) error {
 		}
 	}
 
+	// A reallocated container can get other HP CPUs than it had.
+	if err := p.checkContainerHPRoom(rooms); err != nil {
+		p.allocations = savedAllocations
+		p.saveAllocations()
+		return err
+	}
+
 	return nil
 }
 
 // restoreClaims restores the DRA claims saved before a restart. A claim whose
 // pool is gone or whose CPUs we cannot grant any more moves to other CPUs of
-// the same devices. A claim keeps the memory nodes it had. It fails if a
-// device has too few CPUs for a claim. It also fails if the nodes of a claim
-// have too little memory for it. It fails if a claim may not use its CPU class
-// any more.
+// the same devices. So does an HP claim whose CPUs do not fit in the HP room
+// any more. An HP claim moves only within the HP room. Claims on smaller HP
+// devices get the HP room first. A claim keeps the memory nodes it had. It
+// fails if a device has too few CPUs for a claim. It also fails if the nodes
+// of a claim have too little memory for it. It fails if a claim may not use
+// its CPU class any more. It fails if a claim holds an HP device but the node
+// has none.
 func (p *policy) restoreClaims() error {
 	saved := p.newAllocations()
 	if !p.cache.GetPolicyEntry(keyAllocations, &saved) {
 		return nil
 	}
-	if err := checkHeldClasses(opt.CPUClasses, saved.claims); err != nil {
+	if err := checkHeldClasses(opt, saved.claims); err != nil {
+		return err
+	}
+	if err := p.checkHeldHPDevices(saved.claims); err != nil {
 		return err
 	}
 
@@ -105,15 +126,20 @@ func (p *policy) restoreClaims() error {
 	// Claims which keep their CPUs go first, so that a claim which moves
 	// cannot take the CPUs of another one.
 	moving := saved.lost
-	for uid, c := range saved.claims {
+	uids := p.hpRoomOrder(saved.claims)
+	for _, uid := range uids {
 		if _, ok := moving[uid]; ok {
 			continue
 		}
-		if err := p.reinstateClaim(uid, c); err != nil {
+		if err := p.reinstateClaim(uid, saved.claims[uid]); err != nil {
 			moving[uid] = err
 		}
 	}
-	for uid, why := range moving {
+	for _, uid := range uids {
+		why, ok := moving[uid]
+		if !ok {
+			continue
+		}
 		if err := p.moveClaim(uid, saved.claims[uid], why); err != nil {
 			return err
 		}
@@ -130,6 +156,25 @@ func (p *policy) restoreClaims() error {
 	return nil
 }
 
+// hpRoomOrder returns the UIDs of the claims in the order they get HP room.
+// A claim on a smaller HP device goes first. A claim on a larger HP device
+// can move to the HP room of more punits. A claim without HP CPUs takes no
+// HP room. So it goes first.
+func (p *policy) hpRoomOrder(claims map[string]*claim) []string {
+	size := func(c *claim) int {
+		n := 0
+		for _, device := range c.devices {
+			if cpus, _ := p.draDeviceCPUs(device); p.isHPDevice(device) && (n == 0 || cpus.Size() < n) {
+				n = cpus.Size()
+			}
+		}
+		return n
+	}
+	uids := slices.Sorted(maps.Keys(claims))
+	slices.SortStableFunc(uids, func(a, b string) int { return size(claims[a]) - size(claims[b]) })
+	return uids
+}
+
 // reinstateClaims restores the given claim grants.
 func (p *policy) reinstateClaims(claims map[string]*claim) error {
 	// This restores the CPUs of the claims only. libmem still holds their
@@ -142,14 +187,62 @@ func (p *policy) reinstateClaims(claims map[string]*claim) error {
 	return nil
 }
 
+// checkContainerHPRoom returns an error if the containers take more HP CPUs
+// in a punit than rooms leaves them.
+func (p *policy) checkContainerHPRoom(rooms []cpuclass.HpRoom) error {
+	used := cpuset.New()
+	for _, g := range p.allocations.grants {
+		used = used.Union(p.grantHPCPUs(g))
+	}
+	return p.checkHPRoom(rooms, used)
+}
+
+// grantHPCPUs returns the CPUs that get the HP class from the grant. A
+// container gets its CPU class only with pinned CPUs.
+func (p *policy) grantHPCPUs(g Grant) cpuset.CPUSet {
+	if p.hpClass == "" || !opt.PinCPU || g.CPUClass() != p.hpClass {
+		return cpuset.New()
+	}
+	return g.ExclusiveCPUs()
+}
+
+// checkHPRoom returns an error if the container HP CPUs in used take more of a
+// punit than the room that rooms leaves there. It checks only the punits where
+// a claim holds HP CPUs. More HP CPUs in other punits harm no claim.
+func (p *policy) checkHPRoom(rooms []cpuclass.HpRoom, used cpuset.CPUSet) error {
+	if used.IsEmpty() {
+		return nil
+	}
+	claimed := cpuset.New()
+	for _, c := range p.allocations.claims {
+		claimed = claimed.Union(p.hpCPUs(c))
+	}
+	for _, room := range rooms {
+		if room.CPUs.Intersection(claimed).IsEmpty() {
+			continue
+		}
+		if n := used.Intersection(room.CPUs).Size(); n > room.Left {
+			return policyError("too many HP CPUs of containers in punit %s: %d, DRA claims leave HP room for %d",
+				room.CPUs, n, room.Left)
+		}
+	}
+	return nil
+}
+
 // reinstateClaim restores a claim grant and sets the claim's CPU classes on its
-// CPUs.
+// CPUs. It fails if the claim's HP CPUs do not fit in the HP room.
 func (p *policy) reinstateClaim(uid string, c *claim) error {
 	// A reserved CPU can also be isolated, and Reserve() would then take it
 	// for the isolated part of the claim.
 	if reserved := c.ExclusiveCPUs().Intersection(p.reserved); !reserved.IsEmpty() {
 		return policyError("failed to reinstate DRA claim %s: can't reserve CPUs %s because they are reserved",
 			uid, reserved)
+	}
+	// The room can be smaller than before, for example if fewer CPUs are
+	// available.
+	if !p.fitHPRoom(map[string]*claim{uid: c}) {
+		return policyError("failed to reinstate DRA claim %s: its HP CPUs %s do not fit in the HP room",
+			uid, p.hpCPUs(c))
 	}
 	if _, err := c.GetCPUNode().FreeSupply().Reserve(c.Grant, nil); err != nil {
 		return policyError("failed to reinstate DRA claim %s: %w", uid, err)
