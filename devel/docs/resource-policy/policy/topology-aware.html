@@ -4,7 +4,7 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Topology-Aware Policy &mdash; NRI Plugins v0.15.2-26-g98fecbfb documentation</title>
+  <title>Topology-Aware Policy &mdash; NRI Plugins v0.15.2-35-gb5281771 documentation</title>
       <link rel="stylesheet" type="text/css" href="../../../_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="../../../_static/css/theme.css?v=19f00094" />
 
@@ -15,7 +15,7 @@
   
         <script src="../../../_static/jquery.js?v=5d32c60e"></script>
         <script src="../../../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-        <script src="../../../_static/documentation_options.js?v=6dc8857e"></script>
+        <script src="../../../_static/documentation_options.js?v=44f21d10"></script>
         <script src="../../../_static/doctools.js?v=9a2dae69"></script>
         <script src="../../../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../../../_static/js/theme.js"></script>
@@ -1572,7 +1572,9 @@ one needs to give just the names of the containers, like in the example below.</
 <a class="reference external" href="https://kubernetes.io/docs/concepts/scheduling-eviction/dynamic-resource-allocation/">Dynamic Resource Allocation</a>
 (DRA) claims. With DRA enabled (<code class="docutils literal notranslate"><span class="pre">config.dra.enabled:</span> <span class="pre">true</span></code> in the Helm
 chart), the plugin registers the DRA driver <code class="docutils literal notranslate"><span class="pre">topology-aware.nri.io</span></code>, and the
-chart adds a <code class="docutils literal notranslate"><span class="pre">DeviceClass</span></code> of the same name. A pod uses a <code class="docutils literal notranslate"><span class="pre">ResourceClaim</span></code> to
+chart adds a <code class="docutils literal notranslate"><span class="pre">DeviceClass</span></code> of the same name. The chart also adds a <code class="docutils literal notranslate"><span class="pre">DeviceClass</span></code>
+for each CPU class that a claim may use. See
+<a class="reference internal" href="#cpu-class-of-a-claim">CPU Class of a Claim</a>. A pod uses a <code class="docutils literal notranslate"><span class="pre">ResourceClaim</span></code> to
 claim CPUs or memory on a NUMA node, a socket or the machine. The scheduler
 picks a node with enough capacity. The policy runs the containers of the pod
 on the claimed CPUs and memory nodes.</p>
@@ -1591,8 +1593,11 @@ allocation works, but the scheduler does not count claimed CPUs against the
 The gate also makes the scheduler count claimed memory against the <code class="docutils literal notranslate"><span class="pre">memory</span></code>
 resource of the node.</p></li>
 <li><p>The <code class="docutils literal notranslate"><span class="pre">DRAListTypeAttributes</span></code> feature gate (alpha) is optional. The plugin
-checks at start whether the API server accepts list attributes, and
-publishes the <code class="docutils literal notranslate"><span class="pre">pcieRoot</span></code> attribute only then.</p></li>
+checks at start whether the API server accepts list attributes. It
+publishes the <code class="docutils literal notranslate"><span class="pre">pcieRoot</span></code> and <code class="docutils literal notranslate"><span class="pre">cpuClasses</span></code> attributes only then. Without
+the gate, the scheduler cannot place claims through the <code class="docutils literal notranslate"><span class="pre">DeviceClass</span></code> of a
+CPU class. The plugin logs a warning about this at start and on each
+reconfiguration. Claims without a CPU class work as before.</p></li>
 </ul>
 </section>
 <section id="devices">
@@ -1681,8 +1686,31 @@ already allocated keep their CPUs. The devices have these attributes:</p>
 <td>list of strings</td>
 <td>the PCIe roots of the sockets of the CPUs, with <code>DRAListTypeAttributes</code> only</td>
 </tr>
+<tr>
+<td><code>cpuClasses</code></td>
+<td>list of strings</td>
+<td>the CPU classes a claim may use, with <code>DRAListTypeAttributes</code> only</td>
+</tr>
 </tbody>
 </table>
+<p>The <code class="docutils literal notranslate"><span class="pre">cpuClasses</span></code> attribute lists the sorted names of the
+<a class="reference internal" href="#cpu-class-definitions">CPU classes</a> a claim may use. A claim may not use a
+class with <code class="docutils literal notranslate"><span class="pre">pctPriority:</span> <span class="pre">high</span></code>. Such a class is for HP cores. The policy does
+not count the HP cores that claims take. A claim may also not use a class with
+<code class="docutils literal notranslate"><span class="pre">sstClosID</span></code>, because its CLOS settings can make it a class for HP cores.
+Classes with <code class="docutils literal notranslate"><span class="pre">uncoreMinFreq</span></code>, <code class="docutils literal notranslate"><span class="pre">uncoreMaxFreq</span></code> or <code class="docutils literal notranslate"><span class="pre">turboPriority</span></code> are not for
+claims either. These settings act on a whole package or die. So a claim with
+them would change the CPUs of other workloads. The API server refuses a class
+name longer than 64 bytes in the attribute, so a claim may not use such a
+class. A device has no <code class="docutils literal notranslate"><span class="pre">cpuClasses</span></code> when no class is usable. The policy
+updates the list on each reconfiguration.</p>
+<p>The API server accepts at most 48 attribute values per device. Each item of a
+list counts as one value. The machine device lists every PCIe root of the
+host, so it has the most values. The policy refuses a configuration that would
+give a CPU device more than 48 values. A reconfiguration then fails and keeps
+the old configuration. A start fails with an error that names the device and
+its number of values. On a host with many PCIe roots, remove CPU classes that
+claims do not need.</p>
 <p>Which IDs a device has depends only on its level, so a selector works the
 same way on every machine. A socket device has no <code class="docutils literal notranslate"><span class="pre">numaNode</span></code>, even when its
 socket has one NUMA node, and the machine device has no IDs, even on a machine
@@ -2037,7 +2065,9 @@ changes the memory nodes of the container, the kernel remaps the nodes of the
 memory policy onto the new nodes, but it does not add nodes. A memory policy
 for nodes 0-1 stays on two nodes when the memory nodes grow to 0-3.</p>
 <p>A claim with a bad configuration fails to prepare, and the pod events say
-why.</p>
+why. A config may name only subrequests that the scheduler did not pick. It
+then applies to no result, so the policy does not check it. Such a config can
+be for another node, so its nodes or its class may not exist on this one.</p>
 <p>Claims keep their CPUs when the plugin restarts. If the plugin restarts with a
 configuration which cannot give a claim its CPUs, for example one which
 reserves some of them, the claim moves to other CPUs of the same device, and
@@ -2058,6 +2088,96 @@ unprepares it, and the kubelet cannot do that while the plugin is down, so the
 drained pods stay in Terminating. Once the plugin starts without the cache,
 the kubelet unprepares their claims and the pods go away. Pods which the drain
 leaves running, such as DaemonSet pods, lose the CPUs of their claims.</p>
+</section>
+<section id="cpu-class-of-a-claim">
+<h3>CPU Class of a Claim<a class="headerlink" href="#cpu-class-of-a-claim" title="Link to this heading"></a></h3>
+<p>A claim, or its device class, can set the <a class="reference internal" href="#cpu-class-definitions">CPU class</a>
+of the claimed CPUs. The <code class="docutils literal notranslate"><span class="pre">cpuClass</span></code> field of a <code class="docutils literal notranslate"><span class="pre">TopologyAwareClaimConfig</span></code>
+names an entry in <code class="docutils literal notranslate"><span class="pre">cpuClasses</span></code>.</p>
+<p>The Helm chart adds a <code class="docutils literal notranslate"><span class="pre">DeviceClass</span></code> named <code class="docutils literal notranslate"><span class="pre">&lt;class&gt;.topology-aware.nri.io</span></code> for
+each class in <code class="docutils literal notranslate"><span class="pre">config.cpuClasses</span></code> that a claim may use. Its selector picks only
+CPU devices that list the class in their <code class="docutils literal notranslate"><span class="pre">cpuClasses</span></code> attribute. Its config sets
+<code class="docutils literal notranslate"><span class="pre">cpuClass</span></code> to the class. With DRA enabled, the chart fails to render when
+such a class name does not give a valid <code class="docutils literal notranslate"><span class="pre">DeviceClass</span></code> name. A valid name has
+only lowercase letters, digits, <code class="docutils literal notranslate"><span class="pre">-</span></code> and <code class="docutils literal notranslate"><span class="pre">.</span></code>, and starts and ends with a letter
+or a digit.</p>
+<p>This claim takes two CPUs and runs them with the <code class="docutils literal notranslate"><span class="pre">powersave</span></code> class:</p>
+<div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">resource.k8s.io/v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ResourceClaimTemplate</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">powersave-cpus</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">spec</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">devices</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">requests</span><span class="p">:</span>
+<span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">cpus</span>
+<span class="w">        </span><span class="nt">exactly</span><span class="p">:</span>
+<span class="w">          </span><span class="nt">deviceClassName</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">powersave.topology-aware.nri.io</span>
+<span class="w">          </span><span class="nt">capacity</span><span class="p">:</span>
+<span class="w">            </span><span class="nt">requests</span><span class="p">:</span>
+<span class="w">              </span><span class="nt">cpu</span><span class="p">:</span><span class="w"> </span><span class="s">&quot;2&quot;</span>
+</pre></div>
+</div>
+<p>The chart creates the device classes when you install or upgrade it. A class
+added later through the <code class="docutils literal notranslate"><span class="pre">TopologyAwarePolicy</span></code> custom resource has no
+<code class="docutils literal notranslate"><span class="pre">DeviceClass</span></code>. Write one in the form that the chart uses. This one is for the
+class <code class="docutils literal notranslate"><span class="pre">eco</span></code>:</p>
+<div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">resource.k8s.io/v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">DeviceClass</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">eco.topology-aware.nri.io</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">selectors</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">cel</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">expression</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">&gt;-</span>
+<span class="w">          </span><span class="no">device.driver == &quot;topology-aware.nri.io&quot; &amp;&amp;</span>
+<span class="w">          </span><span class="no">&quot;cpuClasses&quot; in device.attributes[&quot;topology-aware.nri.io&quot;] &amp;&amp;</span>
+<span class="w">          </span><span class="no">&quot;eco&quot; in device.attributes[&quot;topology-aware.nri.io&quot;].cpuClasses</span>
+<span class="w">  </span><span class="nt">config</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">opaque</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">driver</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">topology-aware.nri.io</span>
+<span class="w">        </span><span class="nt">parameters</span><span class="p">:</span>
+<span class="w">          </span><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">config.nri/v1alpha1</span>
+<span class="w">          </span><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">TopologyAwareClaimConfig</span>
+<span class="w">          </span><span class="nt">cpuClass</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">eco</span>
+</pre></div>
+</div>
+<p>The device class selector keeps the claim on nodes that can apply the class.
+The policy sets the class on the claimed CPUs when the kubelet prepares the
+claim. The pod can have any QoS class, because claimed CPUs are always
+exclusive. A config with a <code class="docutils literal notranslate"><span class="pre">requests</span></code> list sets the class only on the CPUs of
+those requests. When the claim is released, its CPUs get the
+<code class="docutils literal notranslate"><span class="pre">sharedPoolCPUClass</span></code>. Without a <code class="docutils literal notranslate"><span class="pre">sharedPoolCPUClass</span></code>, the CPUs keep the claim’s
+class, as the exclusive CPUs of a container do. The policy may fail to write a
+class setting to sysfs.
+It then logs the error. The claim still prepares.</p>
+<p>A request without <code class="docutils literal notranslate"><span class="pre">cpuClass</span></code> gets the <code class="docutils literal notranslate"><span class="pre">defaultExclusiveCPUClass</span></code>, as a
+Guaranteed container without the <code class="docutils literal notranslate"><span class="pre">cpu-class</span></code> annotation does. The policy does
+not save the default class with the claim. After a reconfiguration, claims
+without a class get the new default. So a reconfiguration may change or remove
+the default class while claims use it. If a claim may not use the default
+class, requests without <code class="docutils literal notranslate"><span class="pre">cpuClass</span></code> get no class. The policy logs this at start
+and on each reconfiguration.</p>
+<p>A reconfiguration fails if it removes a class that a claim holds. It also
+fails if it changes the class so that a claim may not use it. The old
+configuration then stays. A restart with such a configuration fails. The
+configuration status names the claim. The saved claims stay. Revert the
+configuration to start the plugin again. A class with <code class="docutils literal notranslate"><span class="pre">pctPriority</span></code> is an
+exception. The failed restart may already give the claimed CPUs the shared
+pool’s priority. The restart after the revert gives them their class again.</p>
+<p>Preparing fails in these cases. The pod events say why.</p>
+<ul class="simple">
+<li><p>No class in <code class="docutils literal notranslate"><span class="pre">cpuClasses</span></code> has the name.</p></li>
+<li><p>The class is one that a claim may not use. The <code class="docutils literal notranslate"><span class="pre">cpuClasses</span></code> attribute of
+the devices lists the classes a claim may use.</p></li>
+<li><p>The config sets <code class="docutils literal notranslate"><span class="pre">cpuClass</span></code> for a request on a memory device. A config
+without a <code class="docutils literal notranslate"><span class="pre">requests</span></code> list applies to every request. So in a claim with
+memory requests, a config with <code class="docutils literal notranslate"><span class="pre">cpuClass</span></code> must list the CPU requests.</p></li>
+<li><p>Two configs set different classes for one request. For <code class="docutils literal notranslate"><span class="pre">memoryPolicy</span></code>, a
+later config overrides an earlier one. For <code class="docutils literal notranslate"><span class="pre">cpuClass</span></code>, it does not. The
+scheduler picked the devices for the CPU class that the <code class="docutils literal notranslate"><span class="pre">DeviceClass</span></code> names.
+So the claim’s own config must not change that class.</p></li>
+</ul>
 </section>
 <section id="known-limitations">
 <h3>Known Limitations<a class="headerlink" href="#known-limitations" title="Link to this heading"></a></h3>
