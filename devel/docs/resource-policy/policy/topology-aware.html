@@ -4,7 +4,7 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Topology-Aware Policy &mdash; NRI Plugins v0.15.2-36-gbd4c17d8 documentation</title>
+  <title>Topology-Aware Policy &mdash; NRI Plugins v0.15.2-40-g6b48ac56 documentation</title>
       <link rel="stylesheet" type="text/css" href="../../../_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="../../../_static/css/theme.css?v=19f00094" />
 
@@ -15,7 +15,7 @@
   
         <script src="../../../_static/jquery.js?v=5d32c60e"></script>
         <script src="../../../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-        <script src="../../../_static/documentation_options.js?v=2b02a015"></script>
+        <script src="../../../_static/documentation_options.js?v=8471a5ad"></script>
         <script src="../../../_static/doctools.js?v=9a2dae69"></script>
         <script src="../../../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../../../_static/js/theme.js"></script>
@@ -2173,10 +2173,77 @@ the devices lists the classes a claim may use.</p></li>
 <li><p>The config sets <code class="docutils literal notranslate"><span class="pre">cpuClass</span></code> for a request on a memory device. A config
 without a <code class="docutils literal notranslate"><span class="pre">requests</span></code> list applies to every request. So in a claim with
 memory requests, a config with <code class="docutils literal notranslate"><span class="pre">cpuClass</span></code> must list the CPU requests.</p></li>
-<li><p>Two configs set different classes for one request. For <code class="docutils literal notranslate"><span class="pre">memoryPolicy</span></code>, a
-later config overrides an earlier one. For <code class="docutils literal notranslate"><span class="pre">cpuClass</span></code>, it does not. The
-scheduler picked the devices for the CPU class that the <code class="docutils literal notranslate"><span class="pre">DeviceClass</span></code> names.
-So the claim’s own config must not change that class.</p></li>
+<li><p>Two configs set different classes for one request. For <code class="docutils literal notranslate"><span class="pre">memoryPolicy</span></code> and
+<code class="docutils literal notranslate"><span class="pre">irqAffinity</span></code>, a later config overrides an earlier one. For <code class="docutils literal notranslate"><span class="pre">cpuClass</span></code>, it
+does not. The scheduler picked the devices for the CPU class that the
+<code class="docutils literal notranslate"><span class="pre">DeviceClass</span></code> names. So the claim’s own config must not change that class.</p></li>
+</ul>
+</section>
+<section id="irq-affinity-of-a-claim">
+<h3>IRQ Affinity of a Claim<a class="headerlink" href="#irq-affinity-of-a-claim" title="Link to this heading"></a></h3>
+<p>A claim, or its device class, can steer IRQs to or away from the claim’s
+CPUs. The <code class="docutils literal notranslate"><span class="pre">irqAffinity</span></code> field in a <code class="docutils literal notranslate"><span class="pre">TopologyAwareClaimConfig</span></code> has the
+<code class="docutils literal notranslate"><span class="pre">claim</span></code>, <code class="docutils literal notranslate"><span class="pre">mask</span></code> and <code class="docutils literal notranslate"><span class="pre">mode</span></code> fields from the <code class="docutils literal notranslate"><span class="pre">irq-affinity</span></code> annotation. They mean
+what they mean in the annotation. <a class="reference internal" href="#irq-cpu-affinity-tuning">IRQ CPU Affinity Tuning</a>
+describes them. The pod can have any QoS class, because claimed CPUs are
+always exclusive.</p>
+<p>This claim takes two CPUs of NUMA node 0. The IRQs of <code class="docutils literal notranslate"><span class="pre">eth0</span></code> run on these
+CPUs. No other IRQ runs on them:</p>
+<div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">resource.k8s.io/v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ResourceClaimTemplate</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">eth0-cpus</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">spec</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">devices</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">requests</span><span class="p">:</span>
+<span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">cpus</span>
+<span class="w">        </span><span class="nt">exactly</span><span class="p">:</span>
+<span class="w">          </span><span class="nt">deviceClassName</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">topology-aware.nri.io</span>
+<span class="w">          </span><span class="nt">selectors</span><span class="p">:</span>
+<span class="w">          </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">cel</span><span class="p">:</span>
+<span class="w">              </span><span class="nt">expression</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">&gt;-</span>
+<span class="w">                </span><span class="no">device.attributes[&quot;topology-aware.nri.io&quot;].level == &quot;numanode&quot; &amp;&amp;</span>
+<span class="w">                </span><span class="no">device.attributes[&quot;resource.kubernetes.io&quot;].numaNode == 0</span>
+<span class="w">          </span><span class="nt">capacity</span><span class="p">:</span>
+<span class="w">            </span><span class="nt">requests</span><span class="p">:</span>
+<span class="w">              </span><span class="nt">cpu</span><span class="p">:</span><span class="w"> </span><span class="s">&quot;2&quot;</span>
+<span class="w">      </span><span class="nt">config</span><span class="p">:</span>
+<span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">opaque</span><span class="p">:</span>
+<span class="w">          </span><span class="nt">driver</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">topology-aware.nri.io</span>
+<span class="w">          </span><span class="nt">parameters</span><span class="p">:</span>
+<span class="w">            </span><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">config.nri/v1alpha1</span>
+<span class="w">            </span><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">TopologyAwareClaimConfig</span>
+<span class="w">            </span><span class="nt">irqAffinity</span><span class="p">:</span>
+<span class="w">              </span><span class="nt">claim</span><span class="p">:</span>
+<span class="w">              </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">&quot;*eth0*&quot;</span>
+<span class="w">              </span><span class="nt">mask</span><span class="p">:</span>
+<span class="w">              </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">&quot;*&quot;</span>
+</pre></div>
+</div>
+<p>The policy sets the IRQ affinity when the kubelet prepares the claim. It
+applies until the claim is released, also while none of the claim’s
+containers runs. A config with a <code class="docutils literal notranslate"><span class="pre">requests</span></code> list uses only the CPUs that those
+requests get. An IRQ that several claims or containers claim gets the CPUs of
+all of them. Masks and modes also work across claims and containers. When a
+claim moves to other CPUs, its IRQs move with it. The policy saves the IRQ
+affinity with the claim. A restart and a reconfiguration set it again. A claim
+prepared again with another IRQ affinity fails.</p>
+<p>A claim’s <code class="docutils literal notranslate"><span class="pre">irqAffinity</span></code> field has no <code class="docutils literal notranslate"><span class="pre">devices</span></code> field. The policy does not
+see the devices that other drivers give the claim. List the IRQs of these
+devices in <code class="docutils literal notranslate"><span class="pre">claim</span></code> instead.</p>
+<p>The kernel refuses to change the affinity of some IRQs, such as the managed
+IRQs of NVMe drives. The policy then logs the IRQ. The claim still prepares.
+The IRQ keeps its affinity.</p>
+<p>Preparing fails in these cases. The pod events say why.</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">irqAffinity</span></code> has a <code class="docutils literal notranslate"><span class="pre">devices</span></code> field.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">mode</span></code> has a value other than <code class="docutils literal notranslate"><span class="pre">mask-first</span></code> or <code class="docutils literal notranslate"><span class="pre">claim-first</span></code>.</p></li>
+<li><p>A pattern in <code class="docutils literal notranslate"><span class="pre">claim</span></code> or <code class="docutils literal notranslate"><span class="pre">mask</span></code> matches an IRQ that <code class="docutils literal notranslate"><span class="pre">controllableInterrupts</span></code>
+does not let the policy control.</p></li>
+<li><p>The config sets <code class="docutils literal notranslate"><span class="pre">irqAffinity</span></code> for a request on a memory device. A config
+without a <code class="docutils literal notranslate"><span class="pre">requests</span></code> list applies to every request. So in a claim with
+memory requests, a config with <code class="docutils literal notranslate"><span class="pre">irqAffinity</span></code> must list the CPU requests.</p></li>
 </ul>
 </section>
 <section id="known-limitations">
