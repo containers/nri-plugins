@@ -2036,6 +2036,28 @@ From each punit, it takes at most the room left there. So a claim on
 of them. Of the CPUs within the room, the policy prefers those that PCT
 suggests for the HP class.
 
+Like any other claim, an HP claim can move to other CPUs of its device. Its
+new CPUs get the HP class. They also stay within the HP room. So an HP claim
+moves to another punit only as many CPUs as that punit has room for. A
+claim on a CPU device can move away from these CPUs to make way for the HP
+claim. It can also move to other CPUs inside the device of the HP claim. The
+capacity of a smaller device counts the CPUs of an HP claim only as far as
+they can move.
+
+A container in the HP class also takes HP room if the policy pins its CPUs.
+In a punit where an HP claim holds CPUs, the container must fit in the HP
+room left there. Otherwise the policy refuses the container. It does not
+look for other CPUs for it. In other punits, containers can take more HP
+CPUs than the room. This harms no claim.
+
+A restart or a reconfiguration checks that each held HP claim still fits in
+the HP room. Fewer available CPUs leave less room. A restart moves a claim
+that does not fit within the HP room. If it cannot, the restart fails.
+Claims on smaller HP devices get the room first. A claim on a larger device
+has more punits to move to. At a reconfiguration, the HP CPUs of containers
+also take room. A reconfiguration with a claim that does not fit fails. The
+old configuration then stays.
+
 Preparing an HP claim fails in these cases. The pod events say why.
 
 - The config sets `cpuClass` for a request on an HP device. The HP device

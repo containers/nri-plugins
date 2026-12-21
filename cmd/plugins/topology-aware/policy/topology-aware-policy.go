@@ -545,7 +545,7 @@ func (p *policy) Reconfigure(newCfg any) error {
 
 	// The checks go before initialize(), because initialize() writes the
 	// new CPU classes to the hardware.
-	if err := checkHeldClasses(cfg.CPUClasses, p.allocations.claims); err != nil {
+	if err := checkHeldClasses(cfg, p.allocations.claims); err != nil {
 		return policyError("failed to reconfigure: %v", err)
 	}
 	if err := p.checkDRAValues(cfg.CPUClasses); err != nil {
@@ -563,30 +563,25 @@ func (p *policy) Reconfigure(newCfg any) error {
 	defer p.applyIrqAffinity("reconfigure")
 
 	if err := p.initialize(); err != nil {
-		*p = savedPolicy
-		opt = p.cfg
-		defaultPrio = p.cfg.DefaultCPUPriority.Value()
+		p.revertConfig(savedPolicy)
 		return policyError("failed to reconfigure: %v", err)
 	}
 
 	if err := p.registerImplicitAffinities(); err != nil {
+		p.revertConfig(savedPolicy)
 		return policyError("failed to reconfigure: %v", err)
 	}
 
 	for _, grant := range allocations.all() {
 		if err := grant.RefetchNodes(); err != nil {
-			*p = savedPolicy
-			opt = p.cfg
-			defaultPrio = p.cfg.DefaultCPUPriority.Value()
+			p.revertConfig(savedPolicy)
 			return policyError("failed to reconfigure: %v", err)
 		}
 	}
 
 	log.Warnf("updating existing allocations...")
 	if err := p.restoreAllocations(&allocations); err != nil {
-		*p = savedPolicy
-		opt = p.cfg
-		defaultPrio = p.cfg.DefaultCPUPriority.Value()
+		p.revertConfig(savedPolicy)
 		return policyError("failed to reconfigure: %v", err)
 	}
 
@@ -601,6 +596,41 @@ func (p *policy) Reconfigure(newCfg any) error {
 	p.metrics = m
 
 	return nil
+}
+
+// revertConfig goes back to the configuration and the allocations of saved
+// after a failed reconfiguration. initialize() may have written the new CPU
+// classes to the hardware. So the old configuration is initialized again.
+// If that fails, the policy keeps the pools and the allocations of saved.
+func (p *policy) revertConfig(saved policy) {
+	allocations := saved.allocations.clone()
+	restore := func() {
+		*p = saved
+		opt = p.cfg
+		defaultPrio = p.cfg.DefaultCPUPriority.Value()
+	}
+	restore()
+
+	err := p.initialize()
+	if err == nil {
+		err = p.registerImplicitAffinities()
+	}
+	for _, grant := range allocations.all() {
+		if err == nil {
+			err = grant.RefetchNodes()
+		}
+	}
+	if err == nil {
+		err = p.restoreAllocations(&allocations)
+	}
+	if err != nil {
+		// initialize() has dropped the grants and the claims. The old pools
+		// still hold them. So the policy keeps the old pools. The CPU
+		// classes on the hardware may then differ.
+		log.Errorf("failed to go back to the old configuration, keeping its allocations: %v", err)
+		restore()
+		p.saveAllocations()
+	}
 }
 
 // Initialize or reinitialize the policy.

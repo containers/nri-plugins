@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	resourceapi "k8s.io/api/resource/v1"
 
@@ -87,17 +88,62 @@ func checkClaimClass(classes []*cfgapi.CPUClass, name string) error {
 }
 
 // checkHeldClasses returns an error if a DRA claim holds a CPU class that
-// checkClaimClass refuses for classes.
-func checkHeldClasses(classes []*cfgapi.CPUClass, claims map[string]*claim) error {
+// checkClaimClass refuses for the classes of cfg. For a result on an HP
+// device, it uses checkHPClass instead.
+func checkHeldClasses(cfg *cfgapi.Config, claims map[string]*claim) error {
 	for _, uid := range slices.Sorted(maps.Keys(claims)) {
-		for _, class := range claims[uid].classes {
+		c := claims[uid]
+		for i, class := range c.classes {
 			if class == "" {
 				continue
 			}
-			if err := checkClaimClass(classes, class); err != nil {
+			var err error
+			if i < len(c.devices) && strings.HasSuffix(c.devices[i], draHPSuffix) {
+				err = checkHPClass(cfg, class)
+			} else {
+				err = checkClaimClass(cfg.CPUClasses, class)
+			}
+			if err != nil {
 				return policyError("DRA claim %s cannot keep its CPU class: %w", uid, err)
 			}
 		}
+	}
+	return nil
+}
+
+// checkHeldHPDevices returns an error if a DRA claim holds an HP device but the
+// node has no HP devices. This happens after a restart if PCT no longer runs
+// in managed mode.
+func (p *policy) checkHeldHPDevices(claims map[string]*claim) error {
+	if p.hpClass != "" {
+		return nil
+	}
+	for _, uid := range slices.Sorted(maps.Keys(claims)) {
+		for _, device := range claims[uid].devices {
+			if strings.HasSuffix(device, draHPSuffix) {
+				return policyError("DRA claim %s cannot keep its HP device %s: PCT does not run in managed mode", uid, device)
+			}
+		}
+	}
+	return nil
+}
+
+// checkHPClass returns an error unless the CPU class is the HP class in cfg.
+// It also returns an error if cfg has no class with pctPriority low, because
+// HP devices need one. It returns an error as well if the class is
+// sharedPoolCPUClass.
+func checkHPClass(cfg *cfgapi.Config, name string) error {
+	if !slices.ContainsFunc(cfg.CPUClasses, func(cc *cfgapi.CPUClass) bool {
+		return cc.Name == name && isHPClass(cc)
+	}) {
+		return fmt.Errorf("CPU class %q is not the HP class, or it sets uncoreMinFreq, uncoreMaxFreq or turboPriority, or its name is longer than %d bytes",
+			name, resourceapi.DeviceAttributeMaxValueLength)
+	}
+	if !slices.ContainsFunc(cfg.CPUClasses, func(cc *cfgapi.CPUClass) bool { return cc.PctPriority == "low" }) {
+		return fmt.Errorf("HP class %q needs a CPU class with pctPriority low", name)
+	}
+	if name == cfg.SharedPoolCpuClass {
+		return fmt.Errorf("HP class %q may not be sharedPoolCPUClass", name)
 	}
 	return nil
 }

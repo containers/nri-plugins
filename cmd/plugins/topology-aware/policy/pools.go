@@ -510,6 +510,13 @@ func (p *policy) allocatePool(container cache.Container, poolHint string) (Grant
 
 	p.updateMemoryZones(updates)
 
+	// The CPUs of the grant do not have the HP class yet. So the HP room does
+	// not count them.
+	if err := p.checkHPRoom(p.hpRooms(cpuset.New(), cpuset.New()), p.grantHPCPUs(grant)); err != nil {
+		grant.Release()
+		return nil, policyError("failed to allocate %s from %s: %v", request, pool.Name(), err)
+	}
+
 	log.Debugf("allocated req '%s' to memory zone %s", container.PrettyName(),
 		grant.GetMemoryZone())
 
