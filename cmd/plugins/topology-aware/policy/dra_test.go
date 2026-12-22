@@ -5633,6 +5633,44 @@ func TestReconfigureIrqAffinityKeepsContainers(t *testing.T) {
 	}
 }
 
+// Test that a reconfiguration keeps the CPU portion of a reserved container.
+func TestReconfigureKeepsReservedPortion(t *testing.T) {
+	cfg := draTestConfig("", "cpuset:15")
+	p, _ := draTestPolicy(t, harness.NewMachine(t, draTestN4c16, harness.Host{}), cfg)
+	ctr := draTestContainer("ctr", v1.PodQOSBurstable, "100m")
+	ctr.namespace = "kube-system"
+	if err := p.AllocateResources(ctr); err != nil {
+		t.Fatalf("failed to allocate container: %v", err)
+	}
+
+	granted := func() int {
+		grant, _ := p.allocations.getGrant("ctr")
+		return grant.GetCPUNode().FreeSupply().GrantedReserved()
+	}
+	if got := granted(); got != 100 {
+		t.Fatalf("pool has %dm reserved CPU granted before a reconfiguration, expected 100m", got)
+	}
+
+	if err := p.Reconfigure(cfg.DeepCopy()); err != nil {
+		t.Fatalf("failed to reconfigure policy: %v", err)
+	}
+	grant, _ := p.allocations.getGrant("ctr")
+	if got := grant.ReservedPortion(); got != 100 {
+		t.Errorf("reserved container has CPU portion %d after a reconfiguration, expected 100", got)
+	}
+	if got := granted(); got != 100 {
+		t.Errorf("pool has %dm reserved CPU granted after a reconfiguration, expected 100m", got)
+	}
+
+	pool := grant.GetCPUNode()
+	if err := p.ReleaseResources(ctr); err != nil {
+		t.Fatalf("failed to release container: %v", err)
+	}
+	if got := pool.FreeSupply().GrantedReserved(); got != 0 {
+		t.Errorf("pool has %dm reserved CPU granted after a release, expected 0m", got)
+	}
+}
+
 // Test that a reconfiguration writes the IRQ affinity for the CPUs the policy
 // may use after it, also when no claim has an IRQ affinity any more. It writes
 // no IRQ affinity if no claim ever had one.
