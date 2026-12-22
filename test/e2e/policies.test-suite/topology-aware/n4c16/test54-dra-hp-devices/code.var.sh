@@ -19,6 +19,11 @@
 # claim fails after the claim got the HP class. The policy gives the room
 # back. A failed test makes the directory writable again.
 #
+# At the end, the test launches the plugin again with HP room in NUMA node 0
+# only. A claim has an ordinary request on socket 0 and an HP request on the
+# machine. The ordinary request leaves node 0 to the HP request. If that needs
+# CPUs of another claim, the other claim moves.
+#
 # The VM has no PCT. So the test seeds the PCT mock with OVERRIDE_SST, as
 # test19-cpuclass does. The mock writes its state to a file on the node. The
 # test reads the CLOS of each CPU from that file. Each socket is one punit
@@ -100,12 +105,25 @@ claim() {
     NAME=$1 wait="" create claim-pod
 }
 
+hp-requests() {
+    # Usage: hp-requests POD
+    #
+    # Create POD with a claim of two requests. cpus0 asks the generic
+    # DeviceClass for 4 CPUs of socket 0. cpus1 asks the HP DeviceClass for 3
+    # HP CPUs of the machine. Container c0 of POD names cpus0, c1 names cpus1.
+    # Do not wait for POD.
+    NAME=$1 CLASS0=topology-aware.nri.io CPUS0=4 SELECTOR0="$socket0" \
+        CLASS1=hp.topology-aware.nri.io CPUS1=3 SELECTOR1="$machine" wait="" create hp-requests-claim
+    NAME=$1 wait="" create requests-pod
+}
+
 verify-claimed() {
-    # Usage: verify-claimed POD N CPUS
+    # Usage: verify-claimed POD N CPUS [CONTAINER]
     #
     # Fail the test unless the claim of POD holds N CPUs, all of them in CPUS.
+    # With CONTAINER, check only the CPUs of the request that it names.
     local got
-    got=$(dra-claimed-cpus "$1")
+    got=$(dra-claimed-cpus "$1" "${4:-}")
     [ "$(wc -w <<< "$(expand-cpulist "$got")")" == "$2" ] && [ -z "$(cpulist-difference "$got" "$3")" ] ||
         error "$1 got claimed CPUs \"$got\", expected $2 CPUs of $3"
 }
@@ -135,6 +153,8 @@ unavailable-cpus() {
 machine='device.attributes["topology-aware.nri.io"].level == "machine"'
 node0='device.attributes["topology-aware.nri.io"].level == "numanode" && device.attributes["resource.kubernetes.io"].numaNode == 0'
 node1='device.attributes["topology-aware.nri.io"].level == "numanode" && device.attributes["resource.kubernetes.io"].numaNode == 1'
+socket0='device.attributes["topology-aware.nri.io"].level == "socket" && device.attributes["topology-aware.nri.io"].socketID == 0'
+socket1='device.attributes["topology-aware.nri.io"].level == "socket" && device.attributes["topology-aware.nri.io"].socketID == 1'
 
 cleanup
 
@@ -144,20 +164,25 @@ hp_cls='{"name": "hp-cls", "minFreq": "turbo", "maxFreq": "turbo", "pctPriority"
 CPU_CLASSES="[$shared_cls, $hp_cls]"
 pkg0='{"id": 0, "cpus": "0-7", "tf_supported": true, "cp_supported": true, "punits": [{"id": 0, "cpus": "0-7", "max_hp_cpus": 4, "guaranteed_hp_cpus": 3}]}'
 pkg1='{"id": 1, "cpus": "8-15", "tf_supported": true, "cp_supported": true, "punits": [{"id": 0, "cpus": "8-15", "max_hp_cpus": 4, "guaranteed_hp_cpus": 2}]}'
-OVERRIDE_SST="{\"supported\": true, \"clos_count\": 4, \"packages\": [$pkg0, $pkg1]}"
+launch() {
+    # Usage: launch PACKAGES
+    #
+    # Launch the plugin with the PCT mock seeded with the JSON list PACKAGES.
+    # Wait for its DRA devices.
+    helm_config=$(DRA_ENABLED=true \
+                  RESERVED_CPU="cpuset:15" \
+                  CPU_CLASSES="$CPU_CLASSES" \
+                  SHARED_CPUCLASS=shared \
+                  RESERVED_CPUCLASS=shared \
+                  DEBUG_LOGGERS="policy cpuclass" \
+                  EXTRA_ENV_OVERRIDE_SYS_CPUFREQ='[{"cpus": "0-15", "base": 2900000, "min": 800000, "max": 3800000}]' \
+                  EXTRA_ENV_OVERRIDE_SST="{\"supported\": true, \"clos_count\": 4, \"packages\": $1}" \
+                  EXTRA_ENV_OVERRIDE_SST_STATE_DIR="$sst_state_dir" \
+        instantiate helm-config.yaml) helm-launch topology-aware
+    wait-dra-devices
+}
 
-helm_config=$(DRA_ENABLED=true \
-              RESERVED_CPU="cpuset:15" \
-              CPU_CLASSES="$CPU_CLASSES" \
-              SHARED_CPUCLASS=shared \
-              RESERVED_CPUCLASS=shared \
-              DEBUG_LOGGERS="policy cpuclass" \
-              EXTRA_ENV_OVERRIDE_SYS_CPUFREQ='[{"cpus": "0-15", "base": 2900000, "min": 800000, "max": 3800000}]' \
-              EXTRA_ENV_OVERRIDE_SST="$OVERRIDE_SST" \
-              EXTRA_ENV_OVERRIDE_SST_STATE_DIR="$sst_state_dir" \
-    instantiate helm-config.yaml) helm-launch topology-aware
-
-wait-dra-devices
+launch "[$pkg0, $pkg1]"
 
 k8s-feature-enabled DRAConsumableCapacity ||
     { cleanup; skip-test "DRAConsumableCapacity is not enabled"; }
@@ -375,6 +400,53 @@ wait-pod-condition --timeout 120 pod8 Ready
 verify-claimed pod8 2 0-3
 wait-clos-cpus 0 "$(dra-claimed-cpus pod8)"
 delete-pods pod8
+wait-clos-cpus 3 0-15
+wait-capacities "$idle"
+
+# A second seed gives socket 0 two punits, one per NUMA node. Only NUMA node 0
+# has HP room, for 3 HP CPUs. A punit without max_hp_cpus has no HP room. So
+# only node 0, socket 0 and the machine have HP devices.
+cleanup
+pkg0='{"id": 0, "cpus": "0-7", "tf_supported": true, "cp_supported": true, "punits": [{"id": 0, "cpus": "0-3", "max_hp_cpus": 4, "guaranteed_hp_cpus": 3}, {"id": 1, "cpus": "4-7"}]}'
+pkg1='{"id": 1, "cpus": "8-15", "tf_supported": true, "cp_supported": true, "punits": [{"id": 0, "cpus": "8-15"}]}'
+launch "[$pkg0, $pkg1]"
+wait-clos-cpus 3 0-15
+idle="cpudevmachine=15 cpudevmachinehp=3 cpudevnuma000=4 cpudevnuma000hp=3 cpudevnuma001=4"
+idle+=" cpudevnuma002=4 cpudevnuma003=3 cpudevsocket000=8 cpudevsocket000hp=3 cpudevsocket001=7"
+wait-capacities "$idle"
+
+# The ordinary request of pod9 picks CPUs first, because its device is
+# smaller. It leaves NUMA node 0 to the HP request. So it gets node 1.
+hp-requests pod9
+wait-pod-condition --timeout 60 pod9 Ready
+verify-claimed pod9 4 4-7 pod9c0
+verify-claimed pod9 3 0-3 pod9c1
+wait-clos-cpus 0 "$(dra-claimed-cpus pod9 pod9c1)"
+delete-pods pod9
+wait-clos-cpus 3 0-15
+wait-capacities "$idle"
+
+# pod10 and pod11 keep the machine claim of pod12 off NUMA node 0 and socket
+# 1. So pod12 gets CPUs of node 1. pod13 makes the same claim as pod9. Its HP
+# request needs 3 CPUs of node 0. So its ordinary request finds only 3 free
+# CPUs of socket 0, and pod12 moves to socket 1.
+claim pod10 topology-aware.nri.io 4 "$node0"
+claim pod11 topology-aware.nri.io 7 "$socket1"
+wait-pod-condition --timeout 60 pod10 Ready
+wait-pod-condition --timeout 60 pod11 Ready
+claim pod12 topology-aware.nri.io 2 "$machine"
+wait-pod-condition --timeout 60 pod12 Ready
+verify-claimed pod12 2 4-7
+delete-pods pod10 pod11
+hp-requests pod13
+wait-pod-condition --timeout 60 pod13 Ready
+verify-claimed pod13 4 0-7 pod13c0
+verify-claimed pod13 3 0-3 pod13c1
+wait-clos-cpus 0 "$(dra-claimed-cpus pod13 pod13c1)"
+[ -n "$(cpulist-difference "$(dra-claimed-cpus pod12)" 0-7)" ] ||
+    error "pod12 got claimed CPUs \"$(dra-claimed-cpus pod12)\", expected some CPUs of socket 1"
+wait-on-claim pod12
+delete-pods pod12 pod13
 wait-clos-cpus 3 0-15
 wait-capacities "$idle"
 

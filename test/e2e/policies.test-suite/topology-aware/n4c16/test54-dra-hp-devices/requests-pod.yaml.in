@@ -1,0 +1,23 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ${NAME}
+spec:
+  resourceClaims:
+  - name: cpus
+    resourceClaimTemplateName: ${NAME}
+  containers:
+  $(for request in 0 1; do echo "
+  - name: ${NAME}c${request}
+    image: quay.io/prometheus/busybox
+    imagePullPolicy: IfNotPresent
+    command:
+      - sh
+      - -c
+      - echo ${NAME}c${request} \$(sleep inf)
+    resources:
+      claims:
+      - name: cpus
+        request: cpus${request}
+  "; done )
+  terminationGracePeriodSeconds: 1
