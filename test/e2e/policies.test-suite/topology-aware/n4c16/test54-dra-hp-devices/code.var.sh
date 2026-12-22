@@ -15,6 +15,10 @@
 # stays on the HP CLOS, because the PCT reset puts it there. So it takes HP
 # room.
 #
+# The test makes the CDI spec directory immutable. So the prepare of an HP
+# claim fails after the claim got the HP class. The policy gives the room
+# back. A failed test makes the directory writable again.
+#
 # The VM has no PCT. So the test seeds the PCT mock with OVERRIDE_SST, as
 # test19-cpuclass does. The mock writes its state to a file on the node. The
 # test reads the CLOS of each CPU from that file. Each socket is one punit
@@ -27,6 +31,8 @@
 sst_state_dir=/var/lib/nri-resource-policy/pct-mock
 
 cleanup() {
+    # A killed run can leave the CDI spec directory immutable.
+    vm-command "chattr -i /var/run/cdi" || :
     cleanup-test --helm --cache --claims
     vm-command "rm -rf $sst_state_dir" || :
 }
@@ -346,6 +352,29 @@ wait-config-status Success 60s
 wait-on-claim pod7
 wait-clos-cpus 0 "$cpus7"
 delete-pods pod7
+wait-clos-cpus 3 0-15
+wait-capacities "$idle"
+
+# The CDI spec directory is immutable. So the prepare of pod8 fails after its
+# claim got the HP class. The policy gives the CPUs and the HP room back. The
+# kubelet retries the prepare. It succeeds once the directory is writable.
+# The trap makes it writable again if the test fails before that.
+trap 'vm-command "chattr -i /var/run/cdi"' EXIT
+vm-command "chattr +i /var/run/cdi"
+claim pod8 hp.topology-aware.nri.io 2 "$node0"
+wait-pod-condition --timeout 60 pod8 PodScheduled
+uid8=$(claim-uid pod8)
+retry-until --timeout 60 --message "the prepare of the claim of pod8 to fail" \
+    'plugin-log "failed to write CDI spec of claim $uid8"' ||
+    error "the prepare of the claim of pod8 did not fail"
+wait-clos-cpus 3 0-15
+wait-capacities "$idle"
+vm-command "chattr -i /var/run/cdi"
+trap - EXIT
+wait-pod-condition --timeout 120 pod8 Ready
+verify-claimed pod8 2 0-3
+wait-clos-cpus 0 "$(dra-claimed-cpus pod8)"
+delete-pods pod8
 wait-clos-cpus 3 0-15
 wait-capacities "$idle"
 
