@@ -5,6 +5,9 @@
 # the HP CLOS. Its release gives the room back. A claim through the generic
 # DeviceClass never gets an HP device.
 #
+# A reconfiguration that renames or removes the HP class fails while a claim
+# holds it. The claim keeps its CPUs on the HP CLOS.
+#
 # The VM has no PCT. So the test seeds the PCT mock with OVERRIDE_SST, as
 # test19-cpuclass does. The mock writes its state to a file on the node. The
 # test reads the CLOS of each CPU from that file. Each socket is one punit
@@ -67,6 +70,14 @@ claim-device() {
         \$(kubectl get pod $1 -o jsonpath='{.status.resourceClaimStatuses[0].resourceClaimName}')"
 }
 
+claim-uid() {
+    # Usage: claim-uid POD
+    #
+    # Print the UID of the claim of POD.
+    vm-command-q "kubectl get resourceclaim -o jsonpath='{.metadata.uid}' \
+        \$(kubectl get pod $1 -o jsonpath='{.status.resourceClaimStatuses[0].resourceClaimName}')"
+}
+
 claim() {
     # Usage: claim POD CLASS CPUS SELECTOR
     #
@@ -80,9 +91,10 @@ node0='device.attributes["topology-aware.nri.io"].level == "numanode" && device.
 
 cleanup
 
-CPU_CLASSES="[
-  { name: shared, minFreq: min  , maxFreq: base , pctPriority: low },
-  { name: hp-cls, minFreq: turbo, maxFreq: turbo, pctPriority: high } ]"
+# The classes are JSON, so that the configuration patches can reuse them.
+shared_cls='{"name": "shared", "minFreq": "min", "maxFreq": "base", "pctPriority": "low"}'
+hp_cls='{"name": "hp-cls", "minFreq": "turbo", "maxFreq": "turbo", "pctPriority": "high"}'
+CPU_CLASSES="[$shared_cls, $hp_cls]"
 pkg0='{"id": 0, "cpus": "0-7", "tf_supported": true, "cp_supported": true, "punits": [{"id": 0, "cpus": "0-7", "max_hp_cpus": 4, "guaranteed_hp_cpus": 3}]}'
 pkg1='{"id": 1, "cpus": "8-15", "tf_supported": true, "cp_supported": true, "punits": [{"id": 0, "cpus": "8-15", "max_hp_cpus": 4, "guaranteed_hp_cpus": 2}]}'
 OVERRIDE_SST="{\"supported\": true, \"clos_count\": 4, \"packages\": [$pkg0, $pkg1]}"
@@ -180,5 +192,28 @@ wait-capacities "$idle"
 claim pod2 topology-aware.nri.io 1 '"pctPriority" in device.attributes["topology-aware.nri.io"]'
 wait-pod-condition --timeout 60 pod2 PodScheduled=false \
     "pod2 was scheduled although the generic DeviceClass leaves out HP devices"
+delete-pods pod2
+
+# pod3 holds the HP class. So the plugin refuses a configuration that renames
+# or removes it. The claim keeps its CPUs on the HP CLOS, and the capacities
+# stay. The original classes apply again after each refusal.
+claim pod3 hp.topology-aware.nri.io 2 "$node0"
+wait-pod-condition --timeout 60 pod3 Ready
+uid3=$(claim-uid pod3)
+cpus3=$(dra-claimed-cpus pod3)
+wait-clos-cpus 0 "$cpus3"
+wait-capacities "$held"
+for classes in "[$shared_cls, ${hp_cls/hp-cls/hp-new}]" "[$shared_cls]"; do
+    patch-policy-config "{\"spec\":{\"cpuClasses\":$classes}}"
+    wait-config-status Failure 90s
+    verify-config-status-error "DRA claim $uid3 cannot keep its CPU class"
+    wait-clos-cpus 0 "$cpus3"
+    wait-capacities "$held"
+    patch-policy-config "{\"spec\":{\"cpuClasses\":$CPU_CLASSES}}"
+    wait-config-status Success 90s
+done
+delete-pods pod3
+wait-clos-cpus 3 0-15
+wait-capacities "$idle"
 
 cleanup
