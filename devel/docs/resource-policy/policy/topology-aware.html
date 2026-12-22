@@ -4,7 +4,7 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Topology-Aware Policy &mdash; NRI Plugins v0.15.2-45-ged4ed40a documentation</title>
+  <title>Topology-Aware Policy &mdash; NRI Plugins v0.15.2-58-ga4ad58a0 documentation</title>
       <link rel="stylesheet" type="text/css" href="../../../_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="../../../_static/css/theme.css?v=19f00094" />
 
@@ -15,7 +15,7 @@
   
         <script src="../../../_static/jquery.js?v=5d32c60e"></script>
         <script src="../../../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-        <script src="../../../_static/documentation_options.js?v=6a044183"></script>
+        <script src="../../../_static/documentation_options.js?v=801c60d2"></script>
         <script src="../../../_static/doctools.js?v=9a2dae69"></script>
         <script src="../../../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../../../_static/js/theme.js"></script>
@@ -1574,10 +1574,11 @@ one needs to give just the names of the containers, like in the example below.</
 chart), the plugin registers the DRA driver <code class="docutils literal notranslate"><span class="pre">topology-aware.nri.io</span></code>, and the
 chart adds a <code class="docutils literal notranslate"><span class="pre">DeviceClass</span></code> of the same name. The chart also adds a <code class="docutils literal notranslate"><span class="pre">DeviceClass</span></code>
 for each CPU class that a claim may use. See
-<a class="reference internal" href="#cpu-class-of-a-claim">CPU Class of a Claim</a>. A pod uses a <code class="docutils literal notranslate"><span class="pre">ResourceClaim</span></code> to
-claim CPUs or memory on a NUMA node, a socket or the machine. The scheduler
-picks a node with enough capacity. The policy runs the containers of the pod
-on the claimed CPUs and memory nodes.</p>
+<a class="reference internal" href="#cpu-class-of-a-claim">CPU Class of a Claim</a>. Another <code class="docutils literal notranslate"><span class="pre">DeviceClass</span></code>,
+<code class="docutils literal notranslate"><span class="pre">hp.topology-aware.nri.io</span></code>, selects <a class="reference internal" href="#hp-devices">HP devices</a>. A pod uses a
+<code class="docutils literal notranslate"><span class="pre">ResourceClaim</span></code> to claim CPUs or memory on a NUMA node, a socket or the
+machine. The scheduler picks a node with enough capacity. The policy runs the
+containers of the pod on the claimed CPUs and memory nodes.</p>
 <section id="requirements">
 <h3>Requirements<a class="headerlink" href="#requirements" title="Link to this heading"></a></h3>
 <ul class="simple">
@@ -1690,6 +1691,11 @@ already allocated keep their CPUs. The devices have these attributes:</p>
 <td><code>cpuClasses</code></td>
 <td>list of strings</td>
 <td>the CPU classes a claim may use, with <code>DRAListTypeAttributes</code> only</td>
+</tr>
+<tr>
+<td><code>pctPriority</code></td>
+<td>string</td>
+<td><code>high</code>, on <a href="#hp-devices">HP devices</a> only</td>
 </tr>
 </tbody>
 </table>
@@ -1836,13 +1842,92 @@ CPUs, they move out of its device first. The containers of a claim move with
 it, and find the new CPUs in the <code class="docutils literal notranslate"><span class="pre">CLAIMED_CPUS</span></code> variable described below.
 Their memory stays on the nodes it was on.</p>
 </section>
+<section id="hp-devices">
+<h3>HP Devices<a class="headerlink" href="#hp-devices" title="Link to this heading"></a></h3>
+<p>When <a class="reference internal" href="#priority-core-turbo-pct">PCT</a> runs in managed mode and a CPU class has
+<code class="docutils literal notranslate"><span class="pre">pctPriority:</span> <span class="pre">high</span></code>, the policy publishes an HP device next to each CPU
+device. The name of an HP device is the name of its CPU device with <code class="docutils literal notranslate"><span class="pre">hp</span></code>
+added: <code class="docutils literal notranslate"><span class="pre">cpudevnuma000hp</span></code>, <code class="docutils literal notranslate"><span class="pre">cpudevsocket000hp</span></code>, <code class="docutils literal notranslate"><span class="pre">cpudevmachinehp</span></code> and so on.
+An HP device has the same CPUs as its CPU device. The policy publishes no HP
+devices in assoc-only mode, where the classes set <code class="docutils literal notranslate"><span class="pre">sstClosID</span></code>.</p>
+<p>The policy also publishes no HP devices in these cases:</p>
+<ul class="simple">
+<li><p>No CPU class has <code class="docutils literal notranslate"><span class="pre">pctPriority:</span> <span class="pre">low</span></code>. The CPUs outside the PCT classes then
+stay on the HP CLOS. So no HP room is left for claims.</p></li>
+<li><p>The HP class sets <code class="docutils literal notranslate"><span class="pre">uncoreMinFreq</span></code>, <code class="docutils literal notranslate"><span class="pre">uncoreMaxFreq</span></code> or <code class="docutils literal notranslate"><span class="pre">turboPriority</span></code>.
+These settings act on a whole package or die. A claim with them would
+change the CPUs of other workloads.</p></li>
+<li><p>The name of the HP class is longer than 64 bytes. The API server refuses
+such a name in the <code class="docutils literal notranslate"><span class="pre">cpuClasses</span></code> attribute.</p></li>
+<li><p>The HP class is <code class="docutils literal notranslate"><span class="pre">sharedPoolCPUClass</span></code>. Freed CPUs then go back to the HP
+class. So they would take the HP room of claims.</p></li>
+</ul>
+<p>PCT keeps the top turbo frequency only for a limited number of HP CPUs in
+each punit. A punit is a package or a die. The HP room left in a punit is its
+guaranteed number of HP CPUs minus its CPUs in the HP class. So containers in
+the HP class lower the room. CPUs outside <code class="docutils literal notranslate"><span class="pre">availableResources</span></code> stay on the HP
+CLOS. So they lower the room too. The capacity <code class="docutils literal notranslate"><span class="pre">cpu</span></code> of an HP device adds
+up, over the punits it has CPUs in, the free CPUs of the device in the punit,
+but at most the room left there. The policy counts the free CPUs as for the
+CPU device. For instance, when a punit has two NUMA nodes, the HP devices of
+both nodes and the HP device of their socket each show the whole room of the
+punit. The policy leaves out an HP device with no capacity, for instance on a
+punit without HP CPUs. A CPU in no punit has no HP room. This happens when SST
+discovery skips a package.</p>
+<p>An HP device has the attributes of its CPU device. It also has the attribute
+<code class="docutils literal notranslate"><span class="pre">pctPriority</span></code> with the value <code class="docutils literal notranslate"><span class="pre">high</span></code>. The name has no domain, so the attribute
+is in the driver domain, <code class="docutils literal notranslate"><span class="pre">topology-aware.nri.io</span></code>. With
+<code class="docutils literal notranslate"><span class="pre">DRAListTypeAttributes</span></code>, the <code class="docutils literal notranslate"><span class="pre">cpuClasses</span></code> attribute of an HP device lists
+only the HP class. CPU devices have no <code class="docutils literal notranslate"><span class="pre">pctPriority</span></code>. A claim on an HP device
+gets the HP class, as <a class="reference internal" href="#hp-claims">HP Claims</a> describes.</p>
+<p>The limit of 48 attribute values that <a class="reference internal" href="#devices">Devices</a> describes holds for
+HP devices too. The policy counts the HP devices for every configuration with
+a class that has <code class="docutils literal notranslate"><span class="pre">pctPriority</span></code> <code class="docutils literal notranslate"><span class="pre">high</span></code>. It counts them even when PCT does not
+run in managed mode.</p>
+<p>The chart adds the <code class="docutils literal notranslate"><span class="pre">DeviceClass</span></code> <code class="docutils literal notranslate"><span class="pre">hp.topology-aware.nri.io</span></code>. It selects the
+devices with <code class="docutils literal notranslate"><span class="pre">pctPriority</span></code> set to <code class="docutils literal notranslate"><span class="pre">high</span></code>. This claim takes two HP CPUs:</p>
+<div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">resource.k8s.io/v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ResourceClaimTemplate</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">hp-cpus</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">spec</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">devices</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">requests</span><span class="p">:</span>
+<span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">cpus</span>
+<span class="w">        </span><span class="nt">exactly</span><span class="p">:</span>
+<span class="w">          </span><span class="nt">deviceClassName</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">hp.topology-aware.nri.io</span>
+<span class="w">          </span><span class="nt">capacity</span><span class="p">:</span>
+<span class="w">            </span><span class="nt">requests</span><span class="p">:</span>
+<span class="w">              </span><span class="nt">cpu</span><span class="p">:</span><span class="w"> </span><span class="s">&quot;2&quot;</span>
+</pre></div>
+</div>
+<p>The <code class="docutils literal notranslate"><span class="pre">DeviceClass</span></code> <code class="docutils literal notranslate"><span class="pre">topology-aware.nri.io</span></code> leaves out HP devices, so an
+ordinary claim through it never gets the HP class. The chart’s device classes
+for CPU classes do not match HP devices either, because an HP device lists
+only the HP class in <code class="docutils literal notranslate"><span class="pre">cpuClasses</span></code>. Your own <code class="docutils literal notranslate"><span class="pre">DeviceClass</span></code> for the driver needs
+the same check. Without it, an ordinary claim can get an HP device. The claim
+then gets the HP class. This <code class="docutils literal notranslate"><span class="pre">DeviceClass</span></code> has the check:</p>
+<div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">resource.k8s.io/v1</span>
+<span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">DeviceClass</span>
+<span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">my-cpus</span>
+<span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">selectors</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">cel</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">expression</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">&gt;-</span>
+<span class="w">          </span><span class="no">device.driver == &quot;topology-aware.nri.io&quot; &amp;&amp;</span>
+<span class="w">          </span><span class="no">!(&quot;pctPriority&quot; in device.attributes[&quot;topology-aware.nri.io&quot;])</span>
+</pre></div>
+</div>
+</section>
 <section id="selecting-devices">
 <h3>Selecting Devices<a class="headerlink" href="#selecting-devices" title="Link to this heading"></a></h3>
 <p>The <code class="docutils literal notranslate"><span class="pre">topology-aware.nri.io</span></code> device class matches the CPU and memory devices
-of every level. The capacity a request names picks the kind of device. The
-scheduler skips a device without that capacity. So a request for
-<code class="docutils literal notranslate"><span class="pre">cpu:</span> <span class="pre">&quot;2&quot;</span></code> never gets a memory device. A request for <code class="docutils literal notranslate"><span class="pre">memory:</span> <span class="pre">4Gi</span></code>
-never gets a CPU device.</p>
+of every level, except <a class="reference internal" href="#hp-devices">HP devices</a>. A request asks for CPUs or
+memory. The scheduler skips the devices that do not offer what the request
+asks for. So a request for <code class="docutils literal notranslate"><span class="pre">cpu:</span> <span class="pre">&quot;2&quot;</span></code> never gets a memory device. A
+request for <code class="docutils literal notranslate"><span class="pre">memory:</span> <span class="pre">4Gi</span></code> never gets a CPU device.</p>
 <p>A selector which reads an attribute that a device does not
 have fails the allocation of the claim on the node, instead of skipping the
 device. A selector on <code class="docutils literal notranslate"><span class="pre">numaNode</span></code> therefore first checks the level, for
@@ -2100,7 +2185,9 @@ CPU devices that list the class in their <code class="docutils literal notransla
 <code class="docutils literal notranslate"><span class="pre">cpuClass</span></code> to the class. With DRA enabled, the chart fails to render when
 such a class name does not give a valid <code class="docutils literal notranslate"><span class="pre">DeviceClass</span></code> name. A valid name has
 only lowercase letters, digits, <code class="docutils literal notranslate"><span class="pre">-</span></code> and <code class="docutils literal notranslate"><span class="pre">.</span></code>, and starts and ends with a letter
-or a digit.</p>
+or a digit. The chart also fails when a class that a claim may use is named
+<code class="docutils literal notranslate"><span class="pre">hp</span></code>, because its <code class="docutils literal notranslate"><span class="pre">DeviceClass</span></code> name would clash with
+<code class="docutils literal notranslate"><span class="pre">hp.topology-aware.nri.io</span></code>. That <code class="docutils literal notranslate"><span class="pre">DeviceClass</span></code> is for <a class="reference internal" href="#hp-devices">HP devices</a>.</p>
 <p>This claim takes two CPUs and runs them with the <code class="docutils literal notranslate"><span class="pre">powersave</span></code> class:</p>
 <div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">resource.k8s.io/v1</span>
 <span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ResourceClaimTemplate</span>
@@ -2177,6 +2264,56 @@ memory requests, a config with <code class="docutils literal notranslate"><span 
 <code class="docutils literal notranslate"><span class="pre">irqAffinity</span></code>, a later config overrides an earlier one. For <code class="docutils literal notranslate"><span class="pre">cpuClass</span></code>, it
 does not. The scheduler picked the devices for the CPU class that the
 <code class="docutils literal notranslate"><span class="pre">DeviceClass</span></code> names. So the claim’s own config must not change that class.</p></li>
+</ul>
+</section>
+<section id="hp-claims">
+<h3>HP Claims<a class="headerlink" href="#hp-claims" title="Link to this heading"></a></h3>
+<p>A claim on an <a class="reference internal" href="#hp-devices">HP device</a> gets the HP class on its CPUs. The HP
+class is the class with <code class="docutils literal notranslate"><span class="pre">pctPriority:</span> <span class="pre">high</span></code>. The claim needs no <code class="docutils literal notranslate"><span class="pre">cpuClass</span></code>
+for it. When the kubelet prepares the claim, the policy associates its CPUs
+to the HP CLOS. When the claim is released, its CPUs get the
+<code class="docutils literal notranslate"><span class="pre">sharedPoolCPUClass</span></code>. Their punits then get the HP room back.</p>
+<p>The policy takes the CPUs of an HP claim only from punits with HP room left.
+From each punit, it takes at most the room left there. So a claim on
+<code class="docutils literal notranslate"><span class="pre">cpudevmachinehp</span></code> can get CPUs of two sockets when no socket has room for all
+of them. Of the CPUs within the room, the policy prefers those that PCT
+suggests for the HP class.</p>
+<p>Like any other claim, an HP claim can move to other CPUs of its device. Its
+new CPUs get the HP class. They also stay within the HP room. So an HP claim
+moves to another punit only as many CPUs as that punit has room for. A
+claim on a CPU device can move away from these CPUs to make way for the HP
+claim. It can also move to other CPUs inside the device of the HP claim. The
+capacity of a smaller device counts the CPUs of an HP claim only as far as
+they can move.</p>
+<p>A container in the HP class also takes HP room if the policy pins its CPUs.
+In a punit where an HP claim holds CPUs, the container must fit in the HP
+room left there. Otherwise the policy refuses the container. It does not
+look for other CPUs for it. In other punits, containers can take more HP
+CPUs than the room. This harms no claim.</p>
+<p>A restart or a reconfiguration checks that each held HP claim still fits in
+the HP room. Fewer available CPUs leave less room. A restart moves a claim
+that does not fit within the HP room. If it cannot, the restart fails.
+Claims on smaller HP devices get the room first. A claim on a larger device
+has more punits to move to. At a reconfiguration, the HP CPUs of containers
+also take room. A reconfiguration with a claim that does not fit fails. The
+old configuration then stays.</p>
+<p>An HP claim holds the HP class. A reconfiguration fails if it renames or
+removes that class. It also fails if the class loses <code class="docutils literal notranslate"><span class="pre">pctPriority:</span> <span class="pre">high</span></code> or
+gets a setting that HP devices do not allow. It fails if no class with
+<code class="docutils literal notranslate"><span class="pre">pctPriority:</span> <span class="pre">low</span></code> is left. It fails as well if the class becomes
+<code class="docutils literal notranslate"><span class="pre">sharedPoolCPUClass</span></code>. The old configuration then stays. A restart
+with such a configuration fails too. A restart or a reconfiguration also
+fails if PCT no longer runs in managed mode, for example on a host without
+SST. The configuration status names the claim. The saved claims stay. Undo
+the change to start the plugin again.</p>
+<p>Preparing an HP claim fails in these cases. The pod events say why.</p>
+<ul class="simple">
+<li><p>The config sets <code class="docutils literal notranslate"><span class="pre">cpuClass</span></code> for a request on an HP device. The HP device
+already gives the HP class.</p></li>
+<li><p>The device punits have less HP room left than the request asks for. The
+scheduler knows only the published capacity. Two claims that it allocates
+before the policy publishes the devices again can together ask for more
+than the room.</p></li>
 </ul>
 </section>
 <section id="irq-affinity-of-a-claim">
