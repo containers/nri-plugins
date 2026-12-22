@@ -1,0 +1,28 @@
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: ${NAME}
+spec:
+  spec:
+    devices:
+      requests:
+      - name: cpus0
+        exactly:
+          deviceClassName: ${CLASS0}
+          selectors:
+          - cel:
+              expression: >-
+                ${SELECTOR0}
+          capacity:
+            requests:
+              cpu: '${CPUS0}'
+      - name: cpus1
+        exactly:
+          deviceClassName: ${CLASS1}
+          selectors:
+          - cel:
+              expression: >-
+                ${SELECTOR1}
+          capacity:
+            requests:
+              cpu: '${CPUS1}'
