@@ -8,6 +8,13 @@
 # A reconfiguration that renames or removes the HP class fails while a claim
 # holds it. The claim keeps its CPUs on the HP CLOS.
 #
+# The test makes CPUs unavailable with availableResources. The running plugin
+# refuses that while a claim holds them or needs their HP room. A restart then
+# moves an HP claim within the HP room. Claims on smaller HP devices get the
+# room first. The restart fails if a claim cannot move. An unavailable CPU
+# stays on the HP CLOS, because the PCT reset puts it there. So it takes HP
+# room.
+#
 # The VM has no PCT. So the test seeds the PCT mock with OVERRIDE_SST, as
 # test19-cpuclass does. The mock writes its state to a file on the node. The
 # test reads the CLOS of each CPU from that file. Each socket is one punit
@@ -87,7 +94,41 @@ claim() {
     NAME=$1 wait="" create claim-pod
 }
 
+verify-claimed() {
+    # Usage: verify-claimed POD N CPUS
+    #
+    # Fail the test unless the claim of POD holds N CPUs, all of them in CPUS.
+    local got
+    got=$(dra-claimed-cpus "$1")
+    [ "$(wc -w <<< "$(expand-cpulist "$got")")" == "$2" ] && [ -z "$(cpulist-difference "$got" "$3")" ] ||
+        error "$1 got claimed CPUs \"$got\", expected $2 CPUs of $3"
+}
+
+wait-on-claim() {
+    # Usage: wait-on-claim POD
+    #
+    # Wait until the container of POD runs on the CPUs of its claim.
+    local pod=$1
+    retry-until --timeout 30 --message "$pod to run on its claimed CPUs" \
+        '[ "$(expand-cpulist "$(container-cpus $pod ${pod}c0)")" == "$(expand-cpulist "$(dra-claimed-cpus $pod)")" ]' ||
+        error "$pod runs on CPUs \"$(container-cpus "$pod" "${pod}c0")\", its claim has \"$(dra-claimed-cpus "$pod")\""
+}
+
+unavailable-cpus() {
+    # Usage: unavailable-cpus [CPUS]
+    #
+    # Patch availableResources so that the policy may use all CPUs but CPUS.
+    # Without CPUS, remove availableResources.
+    local available=null
+    if [ -n "${1:-}" ]; then
+        available="{\"cpu\":\"cpuset:$(cpulist-difference 0-15 "$1" | tr ' ' ,)\"}"
+    fi
+    patch-policy-config "{\"spec\":{\"availableResources\":$available}}"
+}
+
+machine='device.attributes["topology-aware.nri.io"].level == "machine"'
 node0='device.attributes["topology-aware.nri.io"].level == "numanode" && device.attributes["resource.kubernetes.io"].numaNode == 0'
+node1='device.attributes["topology-aware.nri.io"].level == "numanode" && device.attributes["resource.kubernetes.io"].numaNode == 1'
 
 cleanup
 
@@ -213,6 +254,98 @@ for classes in "[$shared_cls, ${hp_cls/hp-cls/hp-new}]" "[$shared_cls]"; do
     wait-config-status Success 90s
 done
 delete-pods pod3
+wait-clos-cpus 3 0-15
+wait-capacities "$idle"
+
+# A CPU of pod4 becomes unavailable. The running plugin refuses that. A
+# restart moves the claim to other CPUs of NUMA node 0. The unavailable CPU
+# stays on the HP CLOS and takes HP room. So socket 0 has no HP room left, and
+# the HP devices of node 1 and socket 0 go away.
+claim pod4 hp.topology-aware.nri.io 2 "$node0"
+wait-pod-condition --timeout 60 pod4 Ready
+cpus4=$(dra-claimed-cpus pod4)
+wait-clos-cpus 0 "$cpus4"
+lost=$(expand-cpulist "$cpus4")
+lost=${lost%% *}
+unavailable-cpus "$lost"
+wait-config-status Failure 90s
+wait-clos-cpus 0 "$cpus4"
+restart-plugin
+wait-config-status Success 60s
+plugin-log "DRA claim $(claim-uid pod4).*moved it from CPUs" ||
+    error "the plugin did not move the claim of pod4"
+verify-claimed pod4 2 "$(cpulist-difference 0-3 "$lost" | tr ' ' ,)"
+wait-on-claim pod4
+moved=$(dra-claimed-cpus pod4)
+wait-clos-cpus 0 "$moved,$lost"
+lost_cpu="cpudevmachine=12 cpudevmachinehp=2 cpudevnuma000=1 cpudevnuma000hp=2 cpudevnuma001=4"
+lost_cpu+=" cpudevnuma002=4 cpudevnuma002hp=2 cpudevnuma003=3 cpudevnuma003hp=2"
+lost_cpu+=" cpudevsocket000=5 cpudevsocket001=7 cpudevsocket001hp=2"
+wait-capacities "$lost_cpu"
+unavailable-cpus
+wait-config-status Success 90s
+wait-clos-cpus 0 "$moved"
+delete-pods pod4
+wait-clos-cpus 3 0-15
+wait-capacities "$idle"
+
+# pod5 holds 2 HP CPUs of socket 0 through the machine HP device. pod6 holds 1
+# HP CPU of NUMA node 1. A free CPU of node 1 becomes unavailable. So socket 0
+# has room for 2 claimed HP CPUs. The running plugin refuses that. On a
+# restart, the claim on the smaller HP device gets the room first. So pod6
+# keeps its CPU, and pod5 moves to socket 1.
+claim pod5 hp.topology-aware.nri.io 2 "$machine"
+wait-pod-condition --timeout 60 pod5 Ready
+verify-claimed pod5 2 0-7
+claim pod6 hp.topology-aware.nri.io 1 "$node1"
+wait-pod-condition --timeout 60 pod6 Ready
+verify-claimed pod6 1 4-7
+cpus5=$(dra-claimed-cpus pod5)
+cpus6=$(dra-claimed-cpus pod6)
+wait-clos-cpus 0 "$cpus5,$cpus6"
+free=$(cpulist-difference 4-7 "$cpus5,$cpus6")
+free=${free%% *}
+unavailable-cpus "$free"
+wait-config-status Failure 90s
+wait-clos-cpus 0 "$cpus5,$cpus6"
+restart-plugin
+wait-config-status Success 60s
+[ "$(dra-claimed-cpus pod6)" == "$cpus6" ] ||
+    error "pod6 got claimed CPUs \"$(dra-claimed-cpus pod6)\" after the restart, expected \"$cpus6\""
+verify-claimed pod5 2 8-14
+wait-on-claim pod5
+wait-on-claim pod6
+moved=$(dra-claimed-cpus pod5)
+wait-clos-cpus 0 "$moved,$cpus6,$free"
+unavailable-cpus
+wait-config-status Success 90s
+delete-pods pod5 pod6
+wait-clos-cpus 3 0-15
+wait-capacities "$idle"
+
+# pod7 holds 2 HP CPUs of NUMA node 0. Two CPUs of node 1 become unavailable.
+# So socket 0 has room for 1 claimed HP CPU. The claim cannot move. So the
+# plugin fails to start until the CPUs are available again. The claim then
+# keeps its CPUs.
+claim pod7 hp.topology-aware.nri.io 2 "$node0"
+wait-pod-condition --timeout 60 pod7 Ready
+uid7=$(claim-uid pod7)
+cpus7=$(dra-claimed-cpus pod7)
+wait-clos-cpus 0 "$cpus7"
+unavailable-cpus 4,5
+wait-config-status Failure 90s
+wait-clos-cpus 0 "$cpus7"
+restart-plugin --no-wait
+wait-config-status-error "failed to initialize.*DRA claim $uid7.*HP room" 60
+unavailable-cpus
+# The plugin restarts with the crash-loop backoff of the kubelet.
+follow-plugin --timeout 180s
+wait-config-status Success 60s
+[ "$(dra-claimed-cpus pod7)" == "$cpus7" ] ||
+    error "pod7 got claimed CPUs \"$(dra-claimed-cpus pod7)\" after the restart, expected \"$cpus7\""
+wait-on-claim pod7
+wait-clos-cpus 0 "$cpus7"
+delete-pods pod7
 wait-clos-cpus 3 0-15
 wait-capacities "$idle"
 
