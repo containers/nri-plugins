@@ -376,10 +376,18 @@ func (h *Harness) ResizeContainer(pod, name string, res Resources) {
 	Log.Infof("===== resize %s/%s", pod, name)
 	h.Owner.Lock()
 	defer h.Owner.Unlock()
+	restore := c.SaveResources()
 	if !c.SetResourceUpdates(nriResources(res)) {
 		return
 	}
-	require.NoError(h.T, h.Policy.UpdateResources(c), "failed to update %s", name)
+	restoreUnchanged := cache.SaveResourcesOfOthers(h.Cache, c)
+	err := h.Policy.UpdateResources(c)
+	if err != nil {
+		restore()
+		restoreUnchanged()
+	}
+	require.NoError(h.T, err, "failed to update %s", name)
+	c.CommitResourceUpdates()
 }
 
 // StopContainer does what the resource manager does for StopContainer and

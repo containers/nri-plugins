@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 
@@ -908,13 +909,14 @@ func TestContainerSaveResources(t *testing.T) {
 		c.SetMemoryLimit(300 << 20)
 		c.SetMemorySwap(400 << 20)
 		c.SetResourceUpdates(guaranteedResources(2000))
+		c.CommitResourceUpdates()
 	}
 	// values are what a container shows of the saved things.
 	values := func(c cache.Container) string {
 		upd, hasUpd := c.GetResourceUpdates()
-		return fmt.Sprintf("cpus %q mems %q shares %d quota %d period %d limit %d swap %d update %v %v pending %v",
+		return fmt.Sprintf("cpus %q mems %q shares %d quota %d period %d limit %d swap %d requirements %v update %v %v pending %v",
 			c.GetCpusetCpus(), c.GetCpusetMems(), c.GetCPUShares(), c.GetCPUQuota(), c.GetCPUPeriod(),
-			c.GetMemoryLimit(), c.GetMemorySwap(), upd, hasUpd, c.GetPending())
+			c.GetMemoryLimit(), c.GetMemorySwap(), c.GetResourceRequirements(), upd, hasUpd, c.GetPending())
 	}
 
 	t.Run("with a pending update", func(t *testing.T) {
@@ -974,10 +976,13 @@ func TestContainerSaveResourcesOfSparseContainers(t *testing.T) {
 			_, _, ctrs := makePopulatedCache(t, []*nri.PodSandbox{nriPod}, []*nri.Container{nriCtr})
 
 			ctr := ctrs[0]
+			quota := ctr.GetCPUQuota()
 			ctr.SaveResources()() // restoring without any change is harmless
 			restore := ctr.SaveResources()
 			require.True(t, ctr.SetResourceUpdates(guaranteedResources(2000)))
+			require.Equal(t, int64(100<<20), ctr.GetMemoryLimit())
 			restore()
+			require.Equal(t, quota, ctr.GetCPUQuota())
 		})
 	}
 }
@@ -987,6 +992,50 @@ func cpuRequest(t *testing.T, r corev1.ResourceRequirements) int64 {
 	qty, ok := r.Requests[corev1.ResourceCPU]
 	require.True(t, ok, "no CPU request in %v", r)
 	return qty.MilliValue()
+}
+
+func TestContainerCommitResourceUpdates(t *testing.T) {
+	_, ctr := makeRunningCtr(t)
+
+	require.True(t, ctr.SetResourceUpdates(guaranteedResources(2000)))
+	require.Equal(t, int64(1000), cpuRequest(t, ctr.GetResourceRequirements()),
+		"a pending update changed the requirements")
+	upd, ok := ctr.GetResourceUpdates()
+	require.True(t, ok)
+	require.Equal(t, int64(2000), cpuRequest(t, upd))
+	require.Equal(t, int64(2048), ctr.GetCPUShares())
+	require.Equal(t, int64(200000), ctr.GetCPUQuota())
+	require.Equal(t, "2-3", ctr.GetCpusetCpus(), "an update changed the cpuset")
+
+	ctr.CommitResourceUpdates()
+	require.Equal(t, int64(2000), cpuRequest(t, ctr.GetResourceRequirements()))
+	_, ok = ctr.GetResourceUpdates()
+	require.False(t, ok, "a committed update is still pending")
+	require.Equal(t, int64(2048), ctr.GetCPUShares())
+	require.Equal(t, int64(200000), ctr.GetCPUQuota())
+	require.Equal(t, int64(100000), ctr.GetCPUPeriod())
+	require.Equal(t, int64(100<<20), ctr.GetMemoryLimit())
+}
+
+func TestContainerRefusedUpdateIsRetried(t *testing.T) {
+	_, ctr := makeRunningCtr(t)
+
+	res := guaranteedResources(2000)
+	res.Memory.Limit = nri.Int64(200 << 20)
+	restore := ctr.SaveResources()
+	require.True(t, ctr.SetResourceUpdates(res))
+	restore()
+
+	require.Equal(t, int64(1000), cpuRequest(t, ctr.GetResourceRequirements()))
+	_, ok := ctr.GetResourceUpdates()
+	require.False(t, ok, "a refused update is still pending")
+	require.Equal(t, int64(1024), ctr.GetCPUShares())
+	require.Equal(t, int64(100000), ctr.GetCPUQuota())
+	require.Equal(t, int64(100<<20), ctr.GetMemoryLimit())
+	require.Equal(t, "2-3", ctr.GetCpusetCpus())
+
+	// The retry compares with the old values, so it is a real update again.
+	require.True(t, ctr.SetResourceUpdates(guaranteedResources(2000)))
 }
 
 // makeAnnotatedCtr returns a running guaranteed container of milliCPU, whose
@@ -1021,6 +1070,40 @@ var requirementsWithStorage = corev1.ResourceRequirements{
 	},
 }
 
+// TestContainerIdenticalUpdateKeepsRequirements checks that an update which is
+// not a real one does not replace exact requirements with an estimate.
+func TestContainerIdenticalUpdateKeepsRequirements(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		requirements corev1.ResourceRequirements
+		milliCPU     int64
+	}{
+		{
+			name:         "requirements which an estimate cannot have",
+			requirements: requirementsWithStorage,
+			milliCPU:     1000,
+		},
+		{
+			// The shares which the kubelet gives for 200m estimate
+			// as 199m.
+			name: "requirements which an estimate rounds",
+			requirements: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("200m")},
+				Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("200m")},
+			},
+			milliCPU: 200,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctr := makeAnnotatedCtr(t, tc.requirements, tc.milliCPU)
+
+			require.False(t, ctr.SetResourceUpdates(guaranteedResources(tc.milliCPU)))
+			ctr.CommitResourceUpdates()
+			require.Equal(t, tc.requirements, ctr.GetResourceRequirements())
+		})
+	}
+}
+
 // TestContainerUpdateToSharesOfPolicy checks that a resize is a real update
 // even if a policy has already set the CPU shares that it has. The
 // topology-aware policy sets the shares for the CPUs of the container, which
@@ -1049,4 +1132,43 @@ func TestContainerIdenticalUpdateTakesRuntimeValues(t *testing.T) {
 	require.False(t, ctr.SetResourceUpdates(res))
 	require.Equal(t, int64(512), ctr.GetCPUShares())
 	require.Equal(t, int64(300<<20), ctr.GetMemorySwap())
+}
+
+// TestCacheDoesNotRestoreResourceUpdates checks that a pending update is not
+// saved, and that a file of an earlier version, which saved one, is read
+// without it.
+func TestCacheDoesNotRestoreResourceUpdates(t *testing.T) {
+	dir := t.TempDir()
+	cch, err := cache.NewCache(cache.Options{CacheDir: dir})
+	require.NoError(t, err)
+
+	nriPod := makePod(WithCgroupParent("/kubepods/pod"))
+	nriCtr := makeCtr(WithCtrPodID(nriPod.GetId()), WithCtrState(cache.ContainerStateRunning))
+	nriCtr.Linux = &nri.LinuxContainer{Resources: guaranteedResources(1000)}
+	cch.InsertPod(nriPod, nil)
+	ctr, err := cch.InsertContainer(nriCtr)
+	require.NoError(t, err)
+
+	require.True(t, ctr.SetResourceUpdates(guaranteedResources(2000)))
+	require.NoError(t, cch.Save())
+	data, err := os.ReadFile(filepath.Join(dir, "cache"))
+	require.NoError(t, err)
+	require.NotContains(t, string(data), "ResourceUpdates")
+
+	// An earlier version saved the update that its policy refused, too.
+	var file map[string]any
+	require.NoError(t, json.Unmarshal(data, &file))
+	saved := file["Containers"].(map[string]any)[nriCtr.GetId()].(map[string]any)
+	saved["ResourceUpdates"] = map[string]any{"requests": map[string]any{"cpu": "2"}}
+	data, err = json.Marshal(file)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "cache"), data, 0600))
+
+	cch, err = cache.NewCache(cache.Options{CacheDir: dir})
+	require.NoError(t, err)
+	ctr, ok := cch.LookupContainer(nriCtr.GetId())
+	require.True(t, ok)
+	require.Equal(t, int64(1000), cpuRequest(t, ctr.GetResourceRequirements()))
+	_, ok = ctr.GetResourceUpdates()
+	require.False(t, ok, "a restored update is pending")
 }
