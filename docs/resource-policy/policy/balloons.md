@@ -76,6 +76,10 @@ The balloons policy integrates into the Kubernetes stack as an NRI
    NodeResourceTopology CRs for scheduler integration and for
    cluster-wide inspection of containers CPU affinity.
 
+5. **In-Place Pod Resize**: Follows changes of the CPU requests of
+   running containers. See
+   [Resizing Containers In Place](#resizing-containers-in-place).
+
 The policy evaluates each container when it starts, assigns it to an
 appropriate balloon based on configuration rules, and sets its CPU and
 memory affinity accordingly.
@@ -431,6 +435,66 @@ balloonTypes:
   allocatorTopologyBalancing: true
   preferNewBalloons: true
 ```
+
+#### Resizing Containers In Place
+
+Kubernetes can change the CPU and memory resources of a running
+container without restarting it, through the resize subresource of its
+pod. See
+[Resize CPU and Memory Resources assigned to Containers](https://kubernetes.io/docs/tasks/configure-pod-container/resize-container-resources/).
+The policy gets the new CPU request before the container runtime
+applies it. The policy tries these steps in order and uses the first
+that works:
+
+1. **Fit**: The new request is smaller than before, or the balloon
+   already has enough CPUs for it. The container stays in its balloon.
+   If the balloon has more CPUs than its containers need now, it
+   deflates.
+2. **Inflate**: The balloon inflates, within its `maxCPUs` and the free
+   CPUs. All containers stay in the balloon, and all of them get the new
+   CPUs of the balloon.
+3. **Move**: Only the resized container moves to another balloon of its
+   balloon type. The policy picks that balloon as it does for a new
+   container, and the balloon can use the CPUs that the container
+   leaves behind. The old balloon can deflate and the new balloon can
+   inflate. This changes the CPUs of the other containers in them, too.
+4. **Refuse**: No balloon can take the container with its new request.
+   The policy refuses the resize, and nothing changes: the container
+   keeps running with its old CPU request, limit and CPUs.
+
+After a refusal, the resize stays in progress. The pod has the condition
+`PodResizeInProgress` with the reason `Error`, and its message is the
+reason that the policy gave. The kubelet retries the resize until the
+container fits, for instance after other containers of the balloon type
+shrink or stop. To cancel the resize, change the resources of the
+container back to what they were. This command shows the message:
+
+```sh
+kubectl get pod POD -o jsonpath='{.status.conditions[?(@.type=="PodResizeInProgress")].message}'
+```
+
+The policy does not evict pods to make room for a resize. Controllers
+which know pod priorities and disruption budgets can do that.
+
+**Limitations:**
+- The policy follows changes of CPU requests only. When the memory
+  limit of a container changes, the container keeps its memory nodes.
+- A container with the resize policy `RestartContainer` for CPU restarts
+  with its new resources. The policy assigns the new container to a
+  balloon like any new container, and creating it fails if it does not
+  fit.
+- The runtime resizes containers without asking the policy while the
+  policy is not running. When the policy starts, it assigns the
+  containers to balloons with their new sizes, oldest pods first. If
+  they do not all fit, the last containers get no balloon and the
+  policy logs a warning. Such a container keeps the CPUs that it had.
+- The policy can refuse a resize near the `maxCPUs` of a balloon, or in
+  a composite balloon, although there are free CPUs.
+- While the policy refuses the resize of one container, the kubelet
+  does not grow the other containers of the same pod, because it does
+  the decreases first and stops at the first update that fails.
+- A container with no CPU request of its own counts as zero CPUs, even
+  if its pod has pod-level resources.
 
 ### CPUs-to-Balloon Selection
 
