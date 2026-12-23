@@ -648,6 +648,38 @@ func (c *container) setResourceValues(r *nri.LinuxResources) {
 	mem.Limit, mem.Swap = nri.Int64(r.Memory.Limit), nri.Int64(r.Memory.Swap)
 }
 
+// refreshResources takes the CPU and memory values which the runtime has for
+// the container, and the requirements estimated from them, if the values
+// differ from the cached ones. The runtime can apply a resize while the plugin
+// is not running, so the cached values can be old. A value which the runtime
+// does not report is left as it is.
+func (c *container) refreshResources(r *nri.LinuxResources) {
+	cached := c.Ctr.GetLinux().GetResources()
+	r = mergeNRIResources(&nri.LinuxResources{Cpu: r.GetCpu(), Memory: r.GetMemory()}, cached)
+	before, now := resourceValuesOf(cached), resourceValuesOf(r)
+
+	// The kubelet changes the CPU shares of a guaranteed container together
+	// with its CPU quota. So if only the shares differ, a policy set them after
+	// the cache was saved, and they do not tell the CPU request. In other
+	// containers they do, because a policy gives these the shares of their
+	// request.
+	unchanged := before
+	if c.GetQOSClass() == v1.PodQOSGuaranteed && before.cpuQuota > 0 {
+		unchanged.cpuShares = now.cpuShares
+	}
+	if now == unchanged {
+		return
+	}
+
+	if c.SetResourceUpdates(r) {
+		c.CommitResourceUpdates()
+	}
+	if after := resourceValuesOf(c.Ctr.GetLinux().GetResources()); after != before {
+		log.Infof("%s: the runtime changed the resources while the plugin was not running: %+v -> %+v",
+			c.PrettyName(), before, after)
+	}
+}
+
 func mergeNRIResources(u *nri.LinuxResources, orig *nri.LinuxResources) *nri.LinuxResources {
 	log.Debugf("merging resource update %+v with fallback/orig %+v", u, orig)
 
