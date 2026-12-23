@@ -283,6 +283,29 @@ config:
 	require.Equal(t, before, dumpState(p))
 }
 
+// TestPinningLeavesCPUSharesAlone checks that the policy leaves the CPU
+// shares of a container to the kubelet, when it allocates the container and
+// when it pins the container again because another one joins its balloon.
+func TestPinningLeavesCPUSharesAlone(t *testing.T) {
+	s := harness.NewScript(t, e2eishPlugin)
+	s.Launch(testTopology, testBaseConfig, `
+config:
+  balloonTypes:
+  - name: flex
+`)
+	s.CreateGuaranteed(harness.PodSpec{CPU: "1", Annotations: map[string]string{balloonKey: "flex"}})
+	c := s.Harness().Ctrs["pod0c0"]
+	cpu := c.GetPendingAdjustment().GetLinux().GetResources().GetCpu()
+	require.NotEmpty(t, cpu.GetCpus(), "the policy did not pin pod0c0")
+	require.Nil(t, cpu.GetShares(), "the policy set the CPU shares of pod0c0 at its creation")
+
+	s.CreateGuaranteed(harness.PodSpec{CPU: "1", Annotations: map[string]string{balloonKey: "flex"}})
+	require.Len(t, s.CPUs("pod0c0"), 2, "pod1c0 did not join the balloon of pod0c0")
+	cpu = c.PeekPendingUpdate().GetLinux().GetResources().GetCpu()
+	require.NotEmpty(t, cpu.GetCpus(), "the policy did not pin pod0c0 again")
+	require.Nil(t, cpu.GetShares(), "the policy set the CPU shares of pod0c0 when it pinned it again")
+}
+
 // TestNewBalloonTooSmallIsUndone checks that a new balloon which turns out
 // too small for a container gives its CPUs back as they were: free, and
 // shared as idle CPUs with the balloons which share them.
