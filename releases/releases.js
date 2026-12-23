@@ -13,6 +13,7 @@ function getReleaseListItems() {
     { name: 'v0.15.0', url: 'v0.15.0' },
     { name: 'v0.15.1', url: 'v0.15.1' },
     { name: 'v0.15.2', url: 'v0.15.2' },
+    { name: 'v0.16.0', url: 'v0.16.0' },
     { name: 'v0.2.0', url: 'v0.2.0' },
     { name: 'v0.2.1', url: 'v0.2.1' },
     { name: 'v0.2.2', url: 'v0.2.2' },
