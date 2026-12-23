@@ -17,6 +17,7 @@ package cache
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -34,6 +35,7 @@ import (
 	"github.com/containers/nri-plugins/pkg/utils"
 
 	nri "github.com/containerd/nri/pkg/api"
+	"google.golang.org/protobuf/proto"
 	v1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/yaml"
 )
@@ -674,6 +676,37 @@ func (c *container) StrictTopologyHints() bool {
 	}
 
 	return strict
+}
+
+func (c *container) SaveResources() func() {
+	// The request is any, because its type depends on the state of the
+	// container.
+	cloneRequest := func(r any) any {
+		if msg, ok := r.(proto.Message); ok {
+			return proto.Clone(msg)
+		}
+		return nil
+	}
+	resources := proto.Clone(c.Ctr.GetLinux().GetResources()).(*nri.LinuxResources)
+	updates := c.ResourceUpdates
+	request := cloneRequest(c.request)
+	pending := maps.Clone(c.pending)
+
+	return func() {
+		// Restore copies the saved values, so that the saved ones stay as
+		// they were and restore can be called again.
+		if c.Ctr.Linux != nil {
+			c.Ctr.Linux.Resources = proto.Clone(resources).(*nri.LinuxResources)
+		}
+		c.ResourceUpdates = updates
+		c.request = cloneRequest(request)
+		c.pending = maps.Clone(pending)
+		if len(pending) > 0 {
+			c.cache.markPending(c)
+		} else {
+			c.cache.clearPending(c)
+		}
+	}
 }
 
 func (c *container) getPendingRequest() any {
