@@ -17,8 +17,10 @@ function cleanup() {
 }
 
 pushd "$REPO_ROOT" > /dev/null
-"${GO_CMD}" mod vendor
-mv vendor "${TEMP_VENDOR_DIR}"
+# Vendor straight into the temporary directory. make generate runs go
+# generate at the same time, and its go commands would fail on a vendor
+# directory in the repository root.
+"${GO_CMD}" mod vendor -o "${TEMP_VENDOR_DIR}"
 
 CODEGEN_PKG=$(cd "${TEMP_VENDOR_DIR}"; "${GO_CMD}" list -m -mod=readonly -f "{{.Dir}}" k8s.io/code-generator)
 popd > /dev/null

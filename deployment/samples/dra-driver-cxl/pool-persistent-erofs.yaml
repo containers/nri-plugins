@@ -1,0 +1,167 @@
+# A read-only filesystem on a persistent-memory device of a memory pool
+# (DeviceClass cxl-pool-persistent). One node writes it once, and many nodes
+# read it in place. The writer's claim requests no shares, so it gets the
+# whole device exclusively. The claim has MemoryConfig device.mode: block, so
+# its container gets the block device of the device's fsdax namespace and
+# writes an erofs image into it. Readers join after the writer is done, with
+# one share each (capacity.requests.shares: "1") and device.mode: fs. Their
+# containers get the erofs mounted read-only at a path, with access direct
+# (the file pages are the device's memory) or cached (the file pages are in
+# the node's page cache). Build the image with -Enoinline_data. Otherwise
+# access direct silently uses the page cache.
+# Apply the sample in two steps. Apply the second when the pod of the first
+# has completed:
+#   kubectl apply -f pool-persistent-erofs.yaml -l step=1
+#   kubectl apply -f pool-persistent-erofs.yaml -l step=2
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaim
+metadata:
+  name: persistent-writer
+  labels:
+    step: "1"
+spec:
+  devices:
+    requests:
+    - name: mem
+      exactly:
+        deviceClassName: cxl-pool-persistent
+        selectors:
+        - cel:
+            expression: 'device.attributes["cxl-pool.nri.io"].serial == "0xc1ae0002"'
+        # no capacity request: the whole device, the only claim of it
+    config:
+    - opaque:
+        driver: cxl-pool.nri.io
+        parameters:
+          apiVersion: cxl.nri.io/v1alpha1
+          kind: MemoryConfig
+          device:
+            mode: block
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: persistent-writer
+  labels:
+    step: "1"
+spec:
+  restartPolicy: Never
+  resourceClaims:
+  - name: mem
+    resourceClaimName: persistent-writer
+  containers:
+  - name: writer
+    image: registry.fedoraproject.org/fedora:43
+    command:
+    - sh
+    - -ec
+    - |
+      dnf install -q -y erofs-utils
+      mkdir -p /tmp/stage
+      head -c 64M /dev/urandom > /tmp/stage/data.bin
+      sha256sum /tmp/stage/data.bin
+      mkfs.erofs -b4096 --dsunit=512 -Enoinline_data /tmp/image.erofs /tmp/stage
+      dev=$CXL_C1AE0002_PATH
+      [ "$(stat -c %s /tmp/image.erofs)" -le "$CXL_C1AE0002_SIZE" ]
+      dd if=/tmp/image.erofs of="$dev" bs=2M oflag=direct conv=fsync
+      echo "wrote the image into $dev"
+    resources:
+      claims:
+      - name: mem
+---
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: persistent-reader-direct
+  labels:
+    step: "2"
+spec:
+  spec:
+    devices:
+      requests:
+      - name: mem
+        exactly:
+          deviceClassName: cxl-pool-persistent
+          selectors:
+          - cel:
+              expression: 'device.attributes["cxl-pool.nri.io"].serial == "0xc1ae0002"'
+          capacity:
+            requests:
+              shares: "1"  # one share
+      config:
+      - opaque:
+          driver: cxl-pool.nri.io
+          parameters:
+            apiVersion: cxl.nri.io/v1alpha1
+            kind: MemoryConfig
+            device:
+              mode: fs
+              readOnly: true
+              path: /data
+---
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: persistent-reader-cached
+  labels:
+    step: "2"
+spec:
+  spec:
+    devices:
+      requests:
+      - name: mem
+        exactly:
+          deviceClassName: cxl-pool-persistent
+          selectors:
+          - cel:
+              expression: 'device.attributes["cxl-pool.nri.io"].serial == "0xc1ae0002"'
+          capacity:
+            requests:
+              shares: "1"  # one share
+      config:
+      - opaque:
+          driver: cxl-pool.nri.io
+          parameters:
+            apiVersion: cxl.nri.io/v1alpha1
+            kind: MemoryConfig
+            device:
+              mode: fs
+              readOnly: true
+              access: cached
+              path: /data
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: persistent-reader-direct
+  labels:
+    step: "2"
+spec:
+  resourceClaims:
+  - name: mem
+    resourceClaimTemplateName: persistent-reader-direct
+  containers:
+  - name: reader
+    image: docker.io/library/busybox:stable
+    command: ["sh", "-c", "env | grep ^CXL_ | sort; sha256sum /data/data.bin; touch /data/x || true; sleep 1000000"]
+    resources:
+      claims:
+      - name: mem
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: persistent-reader-cached
+  labels:
+    step: "2"
+spec:
+  resourceClaims:
+  - name: mem
+    resourceClaimTemplateName: persistent-reader-cached
+  containers:
+  - name: reader
+    image: docker.io/library/busybox:stable
+    command: ["sh", "-c", "env | grep ^CXL_ | sort; sha256sum /data/data.bin; sleep 1000000"]
+    resources:
+      claims:
+      - name: mem
