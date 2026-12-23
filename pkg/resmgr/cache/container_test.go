@@ -26,6 +26,7 @@ import (
 	"github.com/containers/nri-plugins/pkg/resmgr/cache"
 	"github.com/containers/nri-plugins/pkg/utils"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 	corev1 "k8s.io/api/core/v1"
 
 	nri "github.com/containerd/nri/pkg/api"
@@ -861,4 +862,118 @@ func jsonEncode(t *testing.T, o any) string {
 	bytes, err := json.Marshal(o)
 	require.NoError(t, err)
 	return string(bytes)
+}
+
+// guaranteedResources are the resources the kubelet gives a guaranteed
+// container of milliCPU and 100M of memory.
+func guaranteedResources(milliCPU int64) *nri.LinuxResources {
+	quota, period := cache.MilliCPUToQuota(milliCPU)
+	return &nri.LinuxResources{
+		Cpu: &nri.LinuxCPU{
+			Shares: nri.UInt64(cache.MilliCPUToShares(milliCPU)),
+			Quota:  nri.Int64(quota),
+			Period: nri.UInt64(period),
+		},
+		Memory: &nri.LinuxMemory{
+			Limit: nri.Int64(100 << 20),
+		},
+	}
+}
+
+// makeRunningCtr returns a cache with a running guaranteed container of 1
+// CPU, which a policy has pinned to CPUs 2-3, and the container.
+func makeRunningCtr(t *testing.T) (cache.Cache, cache.Container) {
+	t.Helper()
+
+	res := guaranteedResources(1000)
+	res.Cpu.Cpus = "2-3"
+	nriPod := makePod(WithCgroupParent("/kubepods/pod"))
+	nriCtr := makeCtr(WithCtrPodID(nriPod.GetId()), WithCtrState(cache.ContainerStateRunning))
+	nriCtr.Linux = &nri.LinuxContainer{Resources: res}
+
+	c, _, ctrs := makePopulatedCache(t, []*nri.PodSandbox{nriPod}, []*nri.Container{nriCtr})
+	return c, ctrs[0]
+}
+
+func TestContainerSaveResources(t *testing.T) {
+	// changeEverything changes what a policy and the resource manager
+	// change in a container: every cached value and the pending update.
+	changeEverything := func(c cache.Container) {
+		c.SetCpusetCpus("5")
+		c.SetCpusetMems("1")
+		c.SetCPUShares(512)
+		c.SetCPUQuota(50000)
+		c.SetCPUPeriod(50000)
+		c.SetMemoryLimit(300 << 20)
+		c.SetMemorySwap(400 << 20)
+		c.SetResourceUpdates(guaranteedResources(2000))
+	}
+	// values are what a container shows of the saved things.
+	values := func(c cache.Container) string {
+		upd, hasUpd := c.GetResourceUpdates()
+		return fmt.Sprintf("cpus %q mems %q shares %d quota %d period %d limit %d swap %d update %v %v pending %v",
+			c.GetCpusetCpus(), c.GetCpusetMems(), c.GetCPUShares(), c.GetCPUQuota(), c.GetCPUPeriod(),
+			c.GetMemoryLimit(), c.GetMemorySwap(), upd, hasUpd, c.GetPending())
+	}
+
+	t.Run("with a pending update", func(t *testing.T) {
+		cch, ctr := makeRunningCtr(t)
+		ctr.SetCpusetCpus("2")
+		ctr.SetCPUShares(2048)
+		before, pendingBefore := values(ctr), proto.Clone(ctr.PeekPendingUpdate())
+		require.Equal(t, []string{cache.NRI}, ctr.GetPending())
+
+		restore := ctr.SaveResources()
+		changeEverything(ctr)
+		require.NotEqual(t, before, values(ctr))
+		restore()
+
+		require.Equal(t, before, values(ctr))
+		require.True(t, proto.Equal(pendingBefore, ctr.PeekPendingUpdate()),
+			"the pending update is %v, it was %v", ctr.PeekPendingUpdate(), pendingBefore)
+		require.Equal(t, []cache.Container{ctr}, cch.GetPendingContainers())
+
+		// A restore can be repeated, and changes after it do not
+		// change what was saved.
+		changeEverything(ctr)
+		restore()
+		require.Equal(t, before, values(ctr))
+		require.True(t, proto.Equal(pendingBefore, ctr.PeekPendingUpdate()))
+	})
+
+	t.Run("without a pending update", func(t *testing.T) {
+		cch, ctr := makeRunningCtr(t)
+		before := values(ctr)
+		require.Nil(t, ctr.PeekPendingUpdate())
+
+		restore := ctr.SaveResources()
+		changeEverything(ctr)
+		require.NotNil(t, ctr.PeekPendingUpdate())
+		restore()
+
+		require.Equal(t, before, values(ctr))
+		require.Nil(t, ctr.PeekPendingUpdate())
+		require.Empty(t, cch.GetPendingContainers())
+	})
+}
+
+// TestContainerSaveResourcesOfSparseContainers checks that a container that
+// the runtime lists with some of its resources missing can be saved and
+// restored.
+func TestContainerSaveResourcesOfSparseContainers(t *testing.T) {
+	for name, linux := range map[string]*nri.LinuxContainer{
+		"no Linux data": nil,
+		"no resources":  {},
+		"no memory":     {Resources: &nri.LinuxResources{Cpu: guaranteedResources(1000).Cpu}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			nriPod := makePod(WithCgroupParent("/kubepods/pod"))
+			nriCtr := makeCtr(WithCtrPodID(nriPod.GetId()), WithCtrState(cache.ContainerStateRunning))
+			nriCtr.Linux = linux
+			_, _, ctrs := makePopulatedCache(t, []*nri.PodSandbox{nriPod}, []*nri.Container{nriCtr})
+
+			restore := ctrs[0].SaveResources()
+			restore()
+		})
+	}
 }

@@ -280,6 +280,10 @@ type Container interface {
 	// GetResourceUpdates() returns any updated resource requirements for this container.
 	// The updates are calculated from the cgroups parameters in the resource update.
 	GetResourceUpdates() (v1.ResourceRequirements, bool)
+	// SaveResources saves the resources of the container, its pending
+	// resource update and the changes which are pending for the runtime. It
+	// returns a function which gives them back to the container.
+	SaveResources() (restore func())
 
 	// InsertMount inserts a mount into the container.
 	InsertMount(*Mount)
