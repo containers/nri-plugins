@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Block I/O NRI plugin &mdash; NRI Plugins v0.15.2-65-ga321a81f documentation</title>
+      <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=19f00094" />
+
+  
+  <!--[if lt IE 9]>
+    <script src="../_static/js/html5shiv.min.js"></script>
+  <![endif]-->
+  
+        <script src="../_static/jquery.js?v=5d32c60e"></script>
+        <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+        <script src="../_static/documentation_options.js?v=c2cdebf0"></script>
+        <script src="../_static/doctools.js?v=9a2dae69"></script>
+        <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
+    <script src="../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../genindex.html" />
+    <link rel="search" title="Search" href="../search.html" />
+    <link rel="next" title="Deployment" href="deployment/index.html" />
+    <link rel="prev" title="Resctrl-Mon NRI Plugin" href="monitoring/resctrl-mon.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="index.html" class="icon icon-home">
+            NRI Plugins
+          </a>
+              <div class="version">
+                devel
+              </div>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <p class="caption" role="heading"><span class="caption-text">Contents</span></p>
+<ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="introduction.html">Introduction</a></li>
+<li class="toctree-l1"><a class="reference internal" href="resource-policy/index.html">Resource Policy Plugins</a></li>
+<li class="toctree-l1"><a class="reference internal" href="memory/index.html">Memory plugins</a></li>
+<li class="toctree-l1"><a class="reference internal" href="monitoring/index.html">Monitoring plugins</a></li>
+<li class="toctree-l1 current"><a class="current reference internal" href="#">Block I/O NRI plugin</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="#workload-configuration">Workload configuration</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#plugin-configuration">Plugin configuration</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="#example">Example</a></li>
+</ul>
+</li>
+<li class="toctree-l2"><a class="reference internal" href="#developer-s-guide">Developer’s guide</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="#prerequisites">Prerequisites</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#configure-containerd">Configure containerd</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#build-and-run">Build and run</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#deploy">Deploy</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#validation">Validation</a></li>
+</ul>
+</li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="deployment/index.html">Deployment</a></li>
+<li class="toctree-l1"><a class="reference internal" href="contributing.html">Contributing</a></li>
+<li class="toctree-l1"><a class="reference external" href="https://github.com/containers/nri-plugins">Project GitHub repository</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="index.html">NRI Plugins</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="index.html" class="icon icon-home" aria-label="Home"></a></li>
+      <li class="breadcrumb-item active">Block I/O NRI plugin</li>
+      <li class="wy-breadcrumbs-aside">
+            <a href="../_sources/docs/blockio.md.txt" rel="nofollow"> View page source</a>
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="block-i-o-nri-plugin">
+<h1>Block I/O NRI plugin<a class="headerlink" href="#block-i-o-nri-plugin" title="Link to this heading"></a></h1>
+<p>This NRI plugin applies block I/O weights and per-device limits to containers
+using cgroup v2. Workloads select a class defined in the plugin configuration.</p>
+<section id="workload-configuration">
+<h2>Workload configuration<a class="headerlink" href="#workload-configuration" title="Link to this heading"></a></h2>
+<p>Set a default class for the pod and override it for individual containers in the
+pod’s YAML:</p>
+<div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">metadata</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">annotations</span><span class="p">:</span>
+<span class="w">    </span><span class="c1"># Set the default class for all containers in this pod.</span>
+<span class="w">    </span><span class="nt">blockio.resources.beta.kubernetes.io/pod</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">bronze</span>
+
+<span class="w">    </span><span class="c1"># Override the default class for app.</span>
+<span class="w">    </span><span class="nt">blockio.resources.beta.kubernetes.io/container.app</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">gold</span>
+
+<span class="w">    </span><span class="c1"># Remove the default class from sidecar.</span>
+<span class="w">    </span><span class="nt">blockio.resources.beta.kubernetes.io/container.sidecar</span><span class="p">:</span><span class="w"> </span><span class="s">&quot;&quot;</span>
+</pre></div>
+</div>
+<p>The CRI container annotation <code class="docutils literal notranslate"><span class="pre">io.kubernetes.cri.blockio-class</span></code> takes precedence
+over both pod annotations. An empty value clears the class at any level. The
+plugin logs unknown classes and skips the adjustment.</p>
+</section>
+<section id="plugin-configuration">
+<h2>Plugin configuration<a class="headerlink" href="#plugin-configuration" title="Link to this heading"></a></h2>
+<p>Pass a local class file to the plugin with <code class="docutils literal notranslate"><span class="pre">--config</span></code>. List the classes by name
+under <code class="docutils literal notranslate"><span class="pre">Classes</span></code> using the
+<a class="reference external" href="https://github.com/intel/goresctrl/blob/main/doc/blockio.md#configuration">goresctrl block I/O format</a>.</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">Weight</span></code> (10–1000) sets a relative share of I/O under contention. Add <code class="docutils literal notranslate"><span class="pre">Devices</span></code>
+to set a weight for specific devices. The runtime applies weights through
+<code class="docutils literal notranslate"><span class="pre">io.bfq.weight</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">ThrottleReadBps</span></code> and <code class="docutils literal notranslate"><span class="pre">ThrottleWriteBps</span></code> cap bytes per second. <code class="docutils literal notranslate"><span class="pre">ThrottleReadIOPS</span></code>
+and <code class="docutils literal notranslate"><span class="pre">ThrottleWriteIOPS</span></code> cap operations per second. These limits require
+<code class="docutils literal notranslate"><span class="pre">Devices</span></code> and use <code class="docutils literal notranslate"><span class="pre">io.max</span></code>. A value of <code class="docutils literal notranslate"><span class="pre">0</span></code> removes that limit.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">Devices</span></code> accepts block device paths, globs, and symlinks. Each pattern must
+match at least one path, and each match must resolve to a block device on the
+node. Later entries override earlier values for the same device and setting.</p></li>
+</ul>
+<section id="example">
+<h3>Example<a class="headerlink" href="#example" title="Link to this heading"></a></h3>
+<div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">Classes</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">gold</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">Weight</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">400</span>
+<span class="w">  </span><span class="nt">bronze</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">Weight</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">100</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">Devices</span><span class="p">:</span>
+<span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">/dev/nvme0n1</span>
+<span class="w">      </span><span class="nt">ThrottleReadBps</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">50M</span>
+<span class="w">      </span><span class="nt">ThrottleWriteBps</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">10M</span>
+<span class="w">      </span><span class="nt">ThrottleReadIOPS</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">10k</span>
+<span class="w">      </span><span class="nt">ThrottleWriteIOPS</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">5k</span>
+</pre></div>
+</div>
+<p>Replace <code class="docutils literal notranslate"><span class="pre">/dev/nvme0n1</span></code> with a backing device on your nodes. In this example,
+<code class="docutils literal notranslate"><span class="pre">bronze</span></code> caps that device at 50 MB/s for reads and 10 MB/s for writes, and sets
+separate limits on read and write operations.</p>
+<p>The plugin validates the class file and discovers devices at startup. Restart it
+after changing the file or devices. Recreate existing containers to apply the
+updated classes.</p>
+</section>
+</section>
+<section id="developer-s-guide">
+<h2>Developer’s guide<a class="headerlink" href="#developer-s-guide" title="Link to this heading"></a></h2>
+<section id="prerequisites">
+<h3>Prerequisites<a class="headerlink" href="#prerequisites" title="Link to this heading"></a></h3>
+<ul class="simple">
+<li><p>Linux with cgroup v2 and the <code class="docutils literal notranslate"><span class="pre">io</span></code> controller enabled for workload cgroups.</p></li>
+<li><p>For classes with weights, enable the BFQ I/O scheduler on the target devices.
+Per-device weights require Linux 5.4 or later. Container creation fails if the
+runtime cannot write <code class="docutils literal notranslate"><span class="pre">io.bfq.weight</span></code>.</p></li>
+<li><p>Enable external NRI plugin connections in the container runtime. Use an OCI
+runtime that supports multiline cgroup v2 Unified settings.</p></li>
+<li><p>Give the plugin access to the host’s <code class="docutils literal notranslate"><span class="pre">/dev</span></code>, including any configured
+<code class="docutils literal notranslate"><span class="pre">/dev/disk</span></code> symlinks. The plugin reads device metadata and the runtime applies
+the cgroup settings.</p></li>
+</ul>
+</section>
+<section id="configure-containerd">
+<h3>Configure containerd<a class="headerlink" href="#configure-containerd" title="Link to this heading"></a></h3>
+<p>To let NRI manage block I/O, disable other block I/O managers and clear
+<code class="docutils literal notranslate"><span class="pre">blockio_config_file</span></code> in <code class="docutils literal notranslate"><span class="pre">[plugins.&quot;io.containerd.service.v1.tasks-service&quot;]</span></code>.
+Set the following option so containerd accepts class annotations when its own
+class configuration is disabled:</p>
+<div class="highlight-toml notranslate"><div class="highlight"><pre><span></span><span class="k">[plugins.</span><span class="s2">&quot;io.containerd.cri.v1.runtime&quot;</span><span class="k">.containerd]</span>
+<span class="w">  </span><span class="n">ignore_blockio_not_enabled_errors</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span>
+</pre></div>
+</div>
+<p>On containerd 1.7, use <code class="docutils literal notranslate"><span class="pre">[plugins.&quot;io.containerd.grpc.v1.cri&quot;.containerd]</span></code>.
+Restart containerd after changing its configuration.</p>
+</section>
+<section id="build-and-run">
+<h3>Build and run<a class="headerlink" href="#build-and-run" title="Link to this heading"></a></h3>
+<p>Run from the repository root. Update the device patterns in the sample file
+for the node and choose an unused two-digit plugin index.</p>
+<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span>make<span class="w"> </span><span class="nv">PLUGINS</span><span class="o">=</span>nri-blockio<span class="w"> </span>build-plugins
+./build/bin/nri-blockio<span class="w"> </span>--name<span class="w"> </span>blockio<span class="w"> </span>--idx<span class="w"> </span><span class="m">50</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--config<span class="w"> </span>sample-configs/nri-blockio.yaml<span class="w"> </span>--v
+</pre></div>
+</div>
+</section>
+<section id="deploy">
+<h3>Deploy<a class="headerlink" href="#deploy" title="Link to this heading"></a></h3>
+<p>From the repository root, install the chart using the class file you prepared
+for the target nodes. See the <a class="reference internal" href="deployment/helm/blockio.html"><span class="std std-doc">Block I/O Helm chart</span></a>.</p>
+<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span>helm<span class="w"> </span>install<span class="w"> </span>nri-blockio<span class="w"> </span>./deployment/helm/blockio<span class="w"> </span>-n<span class="w"> </span>kube-system<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--set-file<span class="w"> </span><span class="nv">config</span><span class="o">=</span>sample-configs/nri-blockio.yaml
+</pre></div>
+</div>
+</section>
+<section id="validation">
+<h3>Validation<a class="headerlink" href="#validation" title="Link to this heading"></a></h3>
+<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span>go<span class="w"> </span><span class="nb">test</span><span class="w"> </span>-race<span class="w"> </span>./cmd/plugins/blockio
+</pre></div>
+</div>
+<p>To check <code class="docutils literal notranslate"><span class="pre">io.bfq.weight</span></code> and <code class="docutils literal notranslate"><span class="pre">io.max</span></code> in a test VM, build the plugin and its
+image from the repository root, then run the suite. See the
+<a class="reference external" href="https://github.com/containers/nri-plugins/blob/a321a81f55b5c37e789a8d37780752ef5a181d80/test/e2e/README.md">end-to-end test guide</a>.</p>
+<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span>make<span class="w"> </span><span class="nv">PLUGINS</span><span class="o">=</span>nri-blockio<span class="w"> </span>build-plugins
+make<span class="w"> </span><span class="nv">PLUGINS</span><span class="o">=</span>nri-blockio<span class="w"> </span><span class="nv">BINARIES</span><span class="o">=</span><span class="w"> </span><span class="nv">OTHER_IMAGE_TARGETS</span><span class="o">=</span><span class="w"> </span>images
+<span class="nb">cd</span><span class="w"> </span>test/e2e
+./run_tests.sh<span class="w"> </span>io.test-suite
+</pre></div>
+</div>
+<p>The suite uses containerd by default. Set <code class="docutils literal notranslate"><span class="pre">k8scri=crio</span></code> to test CRI-O.</p>
+</section>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="monitoring/resctrl-mon.html" class="btn btn-neutral float-left" title="Resctrl-Mon NRI Plugin" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="deployment/index.html" class="btn btn-neutral float-right" title="Deployment" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2023, various.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script>
+  
+    <div class="rst-versions" data-toggle="rst-versions" role="note" aria-label="versions">
+      <span class="rst-current-version" data-toggle="rst-current-version">
+        <span class="fa fa-book"> GitHub Pages</span>
+        devel
+        <span class="fa fa-caret-down"></span>
+      </span>
+      <div class="rst-other-versions">
+        <dl id="versions">
+          <dt>Versions</dt>
+        </dl>
+        <dl>
+          <dt>
+          <a href="/nri-plugins/releases">all releases</a>
+          </dt>
+        </dl>
+      </div>
+    </div>
+  
+  <script src="../../versions.js"></script>
+  <script>
+      var list = document.getElementById('versions')
+      var menuItems = getVersionsMenuItems();
+      for (var i=0; i < menuItems.length; i++) {
+        var item = document.createElement('dd');
+        var anchor = item.appendChild(document.createElement('a'));
+        anchor.appendChild(document.createTextNode(menuItems[i].name));
+        anchor.href = menuItems[i].url;
+        list.appendChild(item);
+      }
+  </script>
+
+
+</body>
+</html>
