@@ -607,3 +607,34 @@ config:
 	s.DeletePods("default", "pod0")
 	require.Equal(t, before, s.CPUs("pod1c0"))
 }
+
+// TestCompositeResizeFailureChangesNothing checks that a composite balloon
+// whose second component gets no CPUs leaves everything as it was: its first
+// component, the free CPUs, their CPU class, and the idle CPUs which another
+// balloon shares.
+func TestCompositeResizeFailureChangesNothing(t *testing.T) {
+	s, p := launchOn16Cpus(t, cpuClasses, `
+config:
+  balloonTypes:
+  - name: filler
+  - name: sharer
+    shareIdleCPUsInSame: system
+  - name: part
+    cpuClass: fast
+  - name: both
+    components:
+    - balloonType: part
+    - balloonType: part
+`)
+	for _, balloonType := range []string{"both", "filler", "sharer"} {
+		s.CreateGuaranteed(harness.PodSpec{CPU: "1", Annotations: map[string]string{balloonKey: balloonType}})
+	}
+	h := s.Harness()
+	both, filler := p.balloonByContainer(h.Ctrs["pod0c0"]), p.balloonByContainer(h.Ctrs["pod1c0"])
+
+	// The last free CPU is enough for the first component only.
+	require.NoError(t, p.resizeBalloon(filler, (filler.Cpus.Size()+p.freeCpus.Size()-1)*1000))
+	before := dumpState(p)
+	require.Error(t, p.resizeBalloon(both, 4000))
+	require.Equal(t, before, dumpState(p))
+}
