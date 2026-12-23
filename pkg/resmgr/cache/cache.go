@@ -268,21 +268,30 @@ type Container interface {
 	fmt.Stringer
 
 	// GetResourceRequirements returns the resource requirements for this container.
-	// The requirements are calculated from the containers cgroup parameters.
+	// The requirements are calculated from the containers cgroup parameters. A
+	// pending resource update changes them only once it is committed.
 	GetResourceRequirements() v1.ResourceRequirements
 
 	// GetPodResources gets container-specific resources acquired from podresourceapi.
 	GetPodResources() *podresapi.ContainerResources
 
-	// SetResourceUpdates sets updated resources for a container. Returns true if the
-	// resources were really updated.
+	// SetResourceUpdates takes an update that the runtime is about to apply.
+	// If the update changes the resource requirements, it stays pending, and
+	// the function returns true. The cached CPU quota, period, memory limit
+	// and swap follow every update, because the runtime applies them. The
+	// cached CPU shares follow only a real update, because a policy can have
+	// set them.
 	SetResourceUpdates(*nri.LinuxResources) bool
-	// GetResourceUpdates() returns any updated resource requirements for this container.
-	// The updates are calculated from the cgroups parameters in the resource update.
+	// GetResourceUpdates returns the resource requirements of the pending
+	// update, and false if there is none. They are calculated from the cgroup
+	// parameters of the update.
 	GetResourceUpdates() (v1.ResourceRequirements, bool)
-	// SaveResources saves the resources of the container, its pending
-	// resource update and the changes which are pending for the runtime. It
-	// returns a function which gives them back to the container.
+	// CommitResourceUpdates makes the requirements of the pending update the
+	// resource requirements of the container.
+	CommitResourceUpdates()
+	// SaveResources saves the resources of the container, its requirements,
+	// its pending resource update and the changes which are pending for the
+	// runtime. It returns a function which gives them back to the container.
 	SaveResources() (restore func())
 
 	// InsertMount inserts a mount into the container.
@@ -404,7 +413,7 @@ type container struct {
 
 	Requirements    v1.ResourceRequirements
 	PodResources    *podresapi.ContainerResources
-	ResourceUpdates *v1.ResourceRequirements
+	ResourceUpdates *v1.ResourceRequirements `json:"-"` // pending while the policy decides, never saved
 	request         any
 
 	Resources       *nri.LinuxResources
@@ -506,6 +515,8 @@ type Cache interface {
 	BlockSave()
 	// Remove a previous BlockSave.
 	UnblockSave() error
+	// Remove a previous BlockSave without saving the cache.
+	DropSaveBlock()
 
 	// RefreshPods purges/inserts stale/new pods/containers using a pod sandbox list response.
 	RefreshPods([]*nri.PodSandbox, <-chan *podresapi.PodResourcesList) ([]Pod, []Pod, []Container)
@@ -1284,6 +1295,10 @@ func (cch *cache) UnblockSave() error {
 		cch.saveBlock = 0
 	}
 	return nil
+}
+
+func (cch *cache) DropSaveBlock() {
+	cch.saveBlock = max(cch.saveBlock-1, 0)
 }
 
 // Save the state of the cache.

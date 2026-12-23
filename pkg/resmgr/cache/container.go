@@ -574,9 +574,6 @@ func (c *container) SetResourceUpdates(r *nri.LinuxResources) bool {
 
 	same := true
 	orig := c.Requirements
-	if c.ResourceUpdates != nil {
-		orig = *c.ResourceUpdates
-	}
 
 	for res, qty := range updated.Requests {
 		old, ok := orig.Requests[res]
@@ -593,8 +590,6 @@ func (c *container) SetResourceUpdates(r *nri.LinuxResources) bool {
 		}
 	}
 
-	c.ResourceUpdates = &updated
-
 	// The update is not real if it has the requirements of the container.
 	// It is not real either if it has the values which the kubelet gives for
 	// these requirements, because the requirements can be exact, and then the
@@ -608,9 +603,23 @@ func (c *container) SetResourceUpdates(r *nri.LinuxResources) bool {
 		// only its CPU shares, because a policy can have set them.
 		r.Cpu.Shares = nri.UInt64(cached.GetCpu().GetShares())
 		c.setResourceValues(r)
+		c.ResourceUpdates = nil
 		return false
 	}
+
+	// A real update stays pending until the policy accepts it. The cached
+	// values follow it already, so that a later update is merged with them,
+	// and an identical one repeats them.
+	c.ResourceUpdates = &updated
+	c.setResourceValues(r)
 	return true
+}
+
+func (c *container) CommitResourceUpdates() {
+	if c.ResourceUpdates != nil {
+		c.Requirements = *c.ResourceUpdates
+		c.ResourceUpdates = nil
+	}
 }
 
 // resourceValues are the values of resources that an update of the resources
@@ -733,6 +742,7 @@ func (c *container) SaveResources() func() {
 		return nil
 	}
 	resources := proto.Clone(c.Ctr.GetLinux().GetResources()).(*nri.LinuxResources)
+	requirements := c.Requirements
 	updates := c.ResourceUpdates
 	request := cloneRequest(c.request)
 	pending := maps.Clone(c.pending)
@@ -743,6 +753,7 @@ func (c *container) SaveResources() func() {
 		if c.Ctr.Linux != nil {
 			c.Ctr.Linux.Resources = proto.Clone(resources).(*nri.LinuxResources)
 		}
+		c.Requirements = requirements
 		c.ResourceUpdates = updates
 		c.request = cloneRequest(request)
 		c.pending = maps.Clone(pending)
@@ -750,6 +761,34 @@ func (c *container) SaveResources() func() {
 			c.cache.markPending(c)
 		} else {
 			c.cache.clearPending(c)
+		}
+	}
+}
+
+// SaveResourcesOfOthers saves the resources of all containers but c. The
+// function that it returns restores each container whose CPU shares, cpuset
+// and memory nodes are still the saved ones. A policy that refuses an update
+// of c can set another container to the values that it already has, which
+// leaves a needless update pending for it. A container with other values has
+// really moved, so the runtime needs its update.
+func SaveResourcesOfOthers(cch Cache, c Container) (restoreUnchanged func()) {
+	type saved struct {
+		c          Container
+		cpus, mems string
+		shares     int64
+		restore    func()
+	}
+	var all []saved
+	for _, o := range cch.GetContainers() {
+		if o.GetID() != c.GetID() {
+			all = append(all, saved{o, o.GetCpusetCpus(), o.GetCpusetMems(), o.GetCPUShares(), o.SaveResources()})
+		}
+	}
+	return func() {
+		for _, s := range all {
+			if s.c.GetCpusetCpus() == s.cpus && s.c.GetCpusetMems() == s.mems && s.c.GetCPUShares() == s.shares {
+				s.restore()
+			}
 		}
 	}
 }
