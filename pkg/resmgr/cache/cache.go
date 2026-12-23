@@ -520,7 +520,9 @@ type Cache interface {
 
 	// RefreshPods purges/inserts stale/new pods/containers using a pod sandbox list response.
 	RefreshPods([]*nri.PodSandbox, <-chan *podresapi.PodResourcesList) ([]Pod, []Pod, []Container)
-	// RefreshContainers purges/inserts stale/new containers using a container list response.
+	// RefreshContainers purges/inserts stale/new containers using a container list
+	// response, and refreshes the resources of the cached containers whose
+	// resources the runtime changed.
 	RefreshContainers([]*nri.Container) ([]Container, []Container)
 
 	// Get the container (data) directory for a container.
@@ -808,7 +810,9 @@ func (cch *cache) RefreshPods(pods []*nri.PodSandbox, resCh <-chan *podresapi.Po
 	return add, del, containers
 }
 
-// RefreshContainers purges/inserts stale/new containers using a container list response.
+// RefreshContainers purges/inserts stale/new containers using a container list
+// response, and refreshes the resources of the cached containers whose
+// resources the runtime changed.
 func (cch *cache) RefreshContainers(containers []*nri.Container) ([]Container, []Container) {
 	valid := make(map[string]struct{})
 
@@ -817,7 +821,9 @@ func (cch *cache) RefreshContainers(containers []*nri.Container) ([]Container, [
 
 	for _, c := range containers {
 		valid[c.Id] = struct{}{}
-		if _, ok := cch.Containers[c.Id]; !ok {
+		if cached, ok := cch.Containers[c.Id]; ok {
+			cached.refreshResources(c.GetLinux().GetResources())
+		} else {
 			log.Debugf("inserting discovered container %s...", c.Id)
 			inserted, err := cch.InsertContainer(c)
 			if err != nil {
