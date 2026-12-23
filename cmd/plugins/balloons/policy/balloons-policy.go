@@ -291,6 +291,14 @@ func (p *balloons) AllocateResources(c cache.Container) error {
 	defer p.commitCpuClasses()
 	defer p.applyIrqAffinities()
 
+	return p.allocateResources(c)
+}
+
+// allocateResources assigns a container to a balloon, which it inflates or
+// creates for the container if needed. It returns an error if no balloon can
+// take the container. Unlike AllocateResources, it leaves the CPU classes
+// uncommitted, so that a caller can undo it.
+func (p *balloons) allocateResources(c cache.Container) error {
 	if c.PreserveCpuResources() {
 		log.Infof("not handling resources of container %s, preserving CPUs %q and memory %q", c.PrettyName(), c.GetCpusetCpus(), c.GetCpusetMems())
 		return nil
@@ -348,6 +356,14 @@ func (p *balloons) ReleaseResources(c cache.Container) error {
 	defer p.commitCpuClasses()
 	defer p.applyIrqAffinities()
 
+	return p.releaseResources(c)
+}
+
+// releaseResources removes a container from its balloon, which it deflates,
+// or frees if the container was the last one in it. It returns an error if
+// the balloon cannot be deflated. Unlike ReleaseResources, it leaves the CPU
+// classes uncommitted, so that a caller can undo it.
+func (p *balloons) releaseResources(c cache.Container) error {
 	log.Debugf("releasing container %s...", c.PrettyName())
 	if bln := p.balloonByContainer(c); bln != nil {
 		p.dismissContainer(c, bln)
