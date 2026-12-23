@@ -674,7 +674,10 @@ plugin, on the harness of `pkg/testutils/e2eish`. It
   values of the chart merged with the logged ones, as helm merges them, with
   the defaults of the CRD applied, and syncs it with the logged pods,
 - creates and deletes pods as logged, through a real cache, with the
-  resources the kubelet would give them, and
+  resources the kubelet would give them,
+- resizes containers in place as logged. A resize which the policy
+  refuses is tried again after each later step which creates, deletes or
+  resizes containers, the way the kubelet retries it, and
 - evaluates the assertion of each `verify` with `python3`, on the variables
   `verify` sees, computed by the same `lib/topology.py` and
   `lib/py_allowed.py`.

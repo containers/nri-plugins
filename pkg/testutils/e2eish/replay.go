@@ -33,6 +33,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
+	resapi "k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/containers/nri-plugins/pkg/resmgr/cache"
@@ -349,6 +350,9 @@ func replayRecord(t *testing.T, s *Script, r *record, launches map[*record]*laun
 		require.NoError(t, json.Unmarshal(r.Pods, &names), "%s: bad pods", r)
 		s.DeletePods(r.Namespace, names...)
 
+	case "resize":
+		s.replayResize(r)
+
 	case "consts":
 		s.Consts(r.Code)
 
@@ -386,6 +390,26 @@ func replayRecord(t *testing.T, s *Script, r *record, launches map[*record]*laun
 	default:
 		unsupported("unknown record")
 	}
+}
+
+// replayResize replays a resize record, which resize-cpu writes with the CPU
+// as both the request and the limit. Like the generated tests, it leaves out
+// a resize of a pod which is not there, and one in a skipped block.
+func (s *Script) replayResize(r *record) {
+	s.t.Helper()
+	if s.h == nil || s.skipping != "" {
+		return
+	}
+	if p, ok := s.h.Pods[r.Name]; !ok || canonicalNamespace(p.GetNamespace()) != canonicalNamespace(r.Namespace) {
+		Log.Infof("===== ignoring the resize of %s/%s, which is not there", r.Namespace, r.Name)
+		return
+	}
+	cpu, err := resapi.ParseQuantity(r.CPU)
+	if err != nil {
+		s.unsupported("a resize to %s CPUs", strconv.Quote(r.CPU))
+	}
+	milli := cpu.MilliValue()
+	s.ResizeContainer(r.Namespace, r.Name, r.Container, Resources{CPUReq: milli, CPULim: milli})
 }
 
 // runningIDs gives the IDs of the containers of the pods.
@@ -427,6 +451,7 @@ func (h *Harness) forgetGone(pods []*syncPod) []types.NamespacedName {
 			}
 		}
 	}
+	h.retryRefused()
 	return gone
 }
 
