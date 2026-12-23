@@ -46,6 +46,7 @@ var (
 // The methods Synchronize needs of a policy. AllocateClaim fails on purpose:
 // a claim reaching it is what says claims are being served, and failing there
 // keeps the test out of the NRI container updates a real allocation makes.
+func (testPolicy) ForgetRefusedUpdates()                           {}
 func (testPolicy) Sync([]cache.Container, []cache.Container) error { return nil }
 func (testPolicy) ActivePolicy() string                            { return "test-policy" }
 func (testPolicy) GetTopologyZones() []*policy.TopologyZone        { return nil }

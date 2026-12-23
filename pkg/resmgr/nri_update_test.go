@@ -44,12 +44,15 @@ type updatePolicy struct {
 	// zoneReads counts the reads of the topology zones, which the resource
 	// manager does when it updates the node resources.
 	zoneReads int
+	forgets   int
 }
 
 func (p *updatePolicy) GetTopologyZones() []*policy.TopologyZone {
 	p.zoneReads++
 	return nil
 }
+
+func (p *updatePolicy) ForgetRefusedUpdates() { p.forgets++ }
 
 func (p *updatePolicy) UpdateResources(c cache.Container) error {
 	p.updates++
@@ -249,4 +252,13 @@ func TestUpdateContainerIdenticalUpdate(t *testing.T) {
 	require.Nil(t, reply.GetMemory().GetLimit())
 	require.Nil(t, reply.GetMemory().GetSwap())
 	require.Equal(t, int64(300<<20), c.GetMemorySwap())
+}
+
+// TestUpdateContainersForgetsRefusedUpdates tests that the policy can ask for
+// the update of containers after it has changed them on its own, and then it
+// is ready to take a refused update again.
+func TestUpdateContainersForgetsRefusedUpdates(t *testing.T) {
+	m, pol, _ := newUpdateTest(t)
+	require.NoError(t, m.UpdateContainers())
+	require.Equal(t, 1, pol.forgets)
 }
