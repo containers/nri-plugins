@@ -20,7 +20,9 @@ import (
 	"sort"
 	"sync"
 
+	v1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
 	specs "tags.cncf.io/container-device-interface/specs-go"
@@ -218,6 +220,10 @@ type Policy interface {
 	ReleaseResources(cache.Container) error
 	// UpdateResources updates resource allocations of a container.
 	UpdateResources(cache.Container) error
+	// ForgetRefusedUpdates makes UpdateResources ask the policy again about
+	// the updates that it refused. The caller calls it when the policy
+	// changed its allocations on its own.
+	ForgetRefusedUpdates()
 	// ContainerStarted tells the active policy that a container has started.
 	ContainerStarted(cache.Container) error
 	// ExportResourceData exports/updates resource data for the container.
@@ -303,11 +309,20 @@ type ZoneAttribute struct {
 
 // Policy instance/state.
 type policy struct {
-	options  Options          // policy options
-	cache    cache.Cache      // system state cache
-	active   Backend          // our active backend
-	system   system.System    // system/HW/topology info
-	scollect *SystemCollector // system metrics collector
+	options  Options                  // policy options
+	cache    cache.Cache              // system state cache
+	active   Backend                  // our active backend
+	system   system.System            // system/HW/topology info
+	scollect *SystemCollector         // system metrics collector
+	refused  map[string]refusedUpdate // the updates the backend refused, by container ID
+}
+
+// refusedUpdate is a resource update that the backend refused. The policy
+// answers a repeated update with the same error until something that can
+// change the answer happens.
+type refusedUpdate struct {
+	requirements v1.ResourceRequirements
+	err          error
 }
 
 // Out logger instance.
@@ -321,6 +336,7 @@ func NewPolicy(backend Backend, cache cache.Cache, o *Options) (Policy, error) {
 		cache:   cache,
 		options: *o,
 		active:  backend,
+		refused: map[string]refusedUpdate{},
 	}
 
 	sys, err := system.DiscoverSystem()
@@ -363,6 +379,7 @@ func (p *policy) Start(cfg any) error {
 
 // Reconfigure the policy.
 func (p *policy) Reconfigure(cfg any) error {
+	p.ForgetRefusedUpdates()
 	scollect, err := p.newSystemCollector()
 	if err != nil {
 		return err
@@ -373,26 +390,47 @@ func (p *policy) Reconfigure(cfg any) error {
 
 // Sync synchronizes the active policy state.
 func (p *policy) Sync(add []cache.Container, del []cache.Container) error {
+	p.ForgetRefusedUpdates()
 	defer p.scollect.Update()
 	return p.active.Sync(add, del)
 }
 
 // AllocateResources allocates resources for a container.
 func (p *policy) AllocateResources(c cache.Container) error {
+	p.ForgetRefusedUpdates()
 	defer p.scollect.Update()
 	return p.active.AllocateResources(c)
 }
 
 // ReleaseResources release resources of a container.
 func (p *policy) ReleaseResources(c cache.Container) error {
+	p.ForgetRefusedUpdates()
 	defer p.scollect.Update()
 	return p.active.ReleaseResources(c)
 }
 
-// UpdateResources updates resource allocations of a container.
+// UpdateResources updates resource allocations of a container. It answers
+// an update that the backend refused with the same error without asking the
+// backend again.
 func (p *policy) UpdateResources(c cache.Container) error {
+	requirements, _ := c.GetResourceUpdates()
+	if r, ok := p.refused[c.GetID()]; ok && equality.Semantic.DeepEqual(r.requirements, requirements) {
+		return r.err
+	}
+
 	defer p.scollect.Update()
-	return p.active.UpdateResources(c)
+	err := p.active.UpdateResources(c)
+	if err != nil {
+		p.refused[c.GetID()] = refusedUpdate{requirements, err}
+	} else {
+		p.ForgetRefusedUpdates()
+	}
+	return err
+}
+
+// ForgetRefusedUpdates forgets the refused updates.
+func (p *policy) ForgetRefusedUpdates() {
+	clear(p.refused)
 }
 
 // AllocateClaim allocates resources for a claim being prepared.
@@ -400,12 +438,14 @@ func (p *policy) AllocateClaim(
 	claim *resourceapi.ResourceClaim,
 	results []resourceapi.DeviceRequestAllocationResult,
 ) ([]specs.ContainerEdits, error) {
+	p.ForgetRefusedUpdates()
 	defer p.scollect.Update()
 	return p.active.AllocateClaim(claim, results)
 }
 
 // ReleaseClaim releases the resources allocated for the given claim.
 func (p *policy) ReleaseClaim(uid types.UID, undo bool) error {
+	p.ForgetRefusedUpdates()
 	defer p.scollect.Update()
 	return p.active.ReleaseClaim(uid, undo)
 }
