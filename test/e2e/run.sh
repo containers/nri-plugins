@@ -523,6 +523,7 @@ helm-launch() { # script API
     # Supported TARGETs:
     #     topology-aware, balloons, template: launch the given NRI resource policy plugin on VM.
     #     memory-policy, memtierd, blockio: launch the given NRI plugin on VM.
+    #     dra-driver-cxl: launch the CXL DRA driver on VM.
     #
     # Environment variables:
     #     helm_config: configuration helm override values for the plugin
@@ -604,6 +605,10 @@ helm-launch() { # script API
             blockio)
                 ds_name=nri-blockio
                 ctr_name=nri-blockio
+                ;;
+            *dra-driver-cxl*)
+                ds_name=nri-dra-driver-cxl
+                ctr_name=nri-dra-driver-cxl
                 ;;
             *)
                 error "Can't wait for plugin $plugin to start, daemonset_name not set"
