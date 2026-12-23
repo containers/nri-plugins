@@ -651,26 +651,17 @@ func (p *nriPlugin) UpdateContainer(ctx context.Context, pod *api.PodSandbox, co
 
 	if realUpdates := c.SetResourceUpdates(res); !realUpdates {
 		nri.Warnf("UpdateContainer with identical resources, short-circuiting it...")
+		// The reply repeats the CPU shares and the cpuset, because a
+		// policy can have set them. The runtime applies the other values
+		// of the update as they are.
 		if v := c.GetCPUShares(); v != 0 {
 			c.SetCPUShares(v)
-		}
-		if v := c.GetCPUQuota(); v != 0 {
-			c.SetCPUQuota(v)
-		}
-		if v := c.GetCPUPeriod(); v != 0 {
-			c.SetCPUPeriod(v)
 		}
 		if v := c.GetCpusetCpus(); v != "" {
 			c.SetCpusetCpus(v)
 		}
 		if v := c.GetCpusetMems(); v != "" {
 			c.SetCpusetMems(v)
-		}
-		if v := c.GetMemoryLimit(); v != 0 {
-			c.SetMemoryLimit(v)
-		}
-		if v := c.GetMemorySwap(); v != 0 {
-			c.SetMemorySwap(v)
 		}
 	} else {
 		old := c.GetResourceRequirements()

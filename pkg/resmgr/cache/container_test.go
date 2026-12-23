@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 
 	nri "github.com/containerd/nri/pkg/api"
 	"sigs.k8s.io/yaml"
@@ -958,8 +959,8 @@ func TestContainerSaveResources(t *testing.T) {
 }
 
 // TestContainerSaveResourcesOfSparseContainers checks that a container that
-// the runtime lists with some of its resources missing can be saved and
-// restored.
+// the runtime lists with some of its resources missing can be updated, and
+// saved and restored.
 func TestContainerSaveResourcesOfSparseContainers(t *testing.T) {
 	for name, linux := range map[string]*nri.LinuxContainer{
 		"no Linux data": nil,
@@ -972,8 +973,80 @@ func TestContainerSaveResourcesOfSparseContainers(t *testing.T) {
 			nriCtr.Linux = linux
 			_, _, ctrs := makePopulatedCache(t, []*nri.PodSandbox{nriPod}, []*nri.Container{nriCtr})
 
-			restore := ctrs[0].SaveResources()
+			ctr := ctrs[0]
+			ctr.SaveResources()() // restoring without any change is harmless
+			restore := ctr.SaveResources()
+			require.True(t, ctr.SetResourceUpdates(guaranteedResources(2000)))
 			restore()
 		})
 	}
+}
+
+func cpuRequest(t *testing.T, r corev1.ResourceRequirements) int64 {
+	t.Helper()
+	qty, ok := r.Requests[corev1.ResourceCPU]
+	require.True(t, ok, "no CPU request in %v", r)
+	return qty.MilliValue()
+}
+
+// makeAnnotatedCtr returns a running guaranteed container of milliCPU, whose
+// pod has the requirements as the annotation of the webhook.
+func makeAnnotatedCtr(t *testing.T, requirements corev1.ResourceRequirements, milliCPU int64) cache.Container {
+	t.Helper()
+
+	nriPod := makePod(WithCgroupParent("/kubepods/pod"))
+	nriCtr := makeCtr(WithCtrPodID(nriPod.GetId()), WithCtrState(cache.ContainerStateRunning))
+	nriCtr.Linux = &nri.LinuxContainer{Resources: guaranteedResources(milliCPU)}
+	data, err := json.Marshal(map[string]any{
+		"containers": map[string]corev1.ResourceRequirements{nriCtr.GetName(): requirements},
+	})
+	require.NoError(t, err)
+	nriPod.Annotations = map[string]string{cache.AnnotatedResourcesKey: string(data)}
+	_, _, ctrs := makePopulatedCache(t, []*nri.PodSandbox{nriPod}, []*nri.Container{nriCtr})
+	require.Equal(t, requirements, ctrs[0].GetResourceRequirements())
+	return ctrs[0]
+}
+
+// requirementsWithStorage has a request which no cgroup parameter gives, so
+// an estimate cannot have it.
+var requirementsWithStorage = corev1.ResourceRequirements{
+	Requests: corev1.ResourceList{
+		corev1.ResourceCPU:              resource.MustParse("1"),
+		corev1.ResourceMemory:           resource.MustParse("100Mi"),
+		corev1.ResourceEphemeralStorage: resource.MustParse("1Gi"),
+	},
+	Limits: corev1.ResourceList{
+		corev1.ResourceCPU:    resource.MustParse("1"),
+		corev1.ResourceMemory: resource.MustParse("100Mi"),
+	},
+}
+
+// TestContainerUpdateToSharesOfPolicy checks that a resize is a real update
+// even if a policy has already set the CPU shares that it has. The
+// topology-aware policy sets the shares for the CPUs of the container, which
+// can be more or less than its request.
+func TestContainerUpdateToSharesOfPolicy(t *testing.T) {
+	_, ctr := makeRunningCtr(t)
+
+	ctr.SetCPUShares(2048)
+	res := guaranteedResources(1000)
+	res.Cpu.Shares = nri.UInt64(2048)
+	require.True(t, ctr.SetResourceUpdates(res))
+	upd, ok := ctr.GetResourceUpdates()
+	require.True(t, ok)
+	require.Equal(t, int64(2000), cpuRequest(t, upd))
+}
+
+// TestContainerIdenticalUpdateTakesRuntimeValues checks that an update which
+// is not a real one gives the cache the values which the runtime applies,
+// but not the CPU shares, which a policy can have set.
+func TestContainerIdenticalUpdateTakesRuntimeValues(t *testing.T) {
+	ctr := makeAnnotatedCtr(t, requirementsWithStorage, 1000)
+
+	ctr.SetCPUShares(512)
+	res := guaranteedResources(1000)
+	res.Memory.Swap = nri.Int64(300 << 20)
+	require.False(t, ctr.SetResourceUpdates(res))
+	require.Equal(t, int64(512), ctr.GetCPUShares())
+	require.Equal(t, int64(300<<20), ctr.GetMemorySwap())
 }
