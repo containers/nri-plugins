@@ -329,17 +329,31 @@ func (p *policy) UpdateResources(container cache.Container) error {
 	defer p.commitCpuClasses(container.PrettyName())
 	defer p.applyIrqAffinity(container.PrettyName())
 
-	grant, found := p.releasePool(container)
+	grant, found := p.allocations.getGrant(container.GetID())
 	if !found {
 		log.Warnf("can't find allocation to update for %s", container.PrettyName())
 		return p.AllocateResources(container)
 	}
+	// The release stops the cold start timer of the grant. The timer is
+	// taken aside, because a refused update must not end the cold start.
+	coldStart := grant.ClearTimer()
+	p.releasePool(container)
 	p.updateSharedAllocations(&grant)
 
 	poolHint := grant.GetCPUNode().Name()
 	err := p.allocateResources(container, poolHint)
 	if err != nil {
+		// The runtime applies nothing of a refused update, so the
+		// container gets back the resources it had.
+		if rerr := p.reinstateGrants(map[string]Grant{container.GetID(): grant}); rerr != nil {
+			log.Errorf("failed to give %s its resources back: %v", container.PrettyName(), rerr)
+		}
+		grant.AddTimer(coldStart)
+		p.saveAllocations()
 		return err
+	}
+	if coldStart != nil {
+		coldStart.Stop()
 	}
 
 	p.root.Dump("<post-update>")
