@@ -19,9 +19,14 @@ import (
 	"reflect"
 	"testing"
 
+	v1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
 	specs "tags.cncf.io/container-device-interface/specs-go"
+
+	"github.com/containers/nri-plugins/pkg/resmgr/cache"
+	system "github.com/containers/nri-plugins/pkg/sysfs"
 )
 
 // draBackend is a backend which only implements the DRA methods. Embedding the
@@ -116,5 +121,128 @@ func TestClaims(t *testing.T) {
 	backend.err = ErrNoDRAClaims
 	if _, err := p.Claims(); !errors.Is(err, ErrNoDRAClaims) {
 		t.Errorf("Claims() returned error %v, expected %v", err, ErrNoDRAClaims)
+	}
+}
+
+// updateBackend counts the resource updates it is asked for, and refuses them
+// with err. It accepts everything else.
+type updateBackend struct {
+	Backend
+
+	updates int
+	err     error
+}
+
+func (b *updateBackend) UpdateResources(cache.Container) error {
+	b.updates++
+	return b.err
+}
+
+func (b *updateBackend) Name() string                                    { return "test" }
+func (b *updateBackend) Reconfigure(any) error                           { return nil }
+func (b *updateBackend) Sync([]cache.Container, []cache.Container) error { return nil }
+func (b *updateBackend) AllocateResources(cache.Container) error         { return nil }
+func (b *updateBackend) ReleaseResources(cache.Container) error          { return nil }
+func (b *updateBackend) AllocateClaim(*resourceapi.ResourceClaim, []resourceapi.DeviceRequestAllocationResult) ([]specs.ContainerEdits, error) {
+	return nil, nil
+}
+func (b *updateBackend) ReleaseClaim(types.UID, bool) error { return nil }
+
+// noSystem and noContainers are enough for a policy to reconfigure.
+type noSystem struct{ system.System }
+
+func (noSystem) NodeIDs() []int { return nil }
+func (noSystem) CPUIDs() []int  { return nil }
+
+type noContainers struct{ cache.Cache }
+
+func (noContainers) GetContainers() []cache.Container { return nil }
+
+// pendingUpdate is a container with a pending resource update of cpu CPUs.
+type pendingUpdate struct {
+	cache.Container
+
+	id  string
+	cpu string
+}
+
+func (c *pendingUpdate) GetID() string { return c.id }
+func (c *pendingUpdate) GetResourceUpdates() (v1.ResourceRequirements, bool) {
+	return v1.ResourceRequirements{Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse(c.cpu)}}, true
+}
+
+// refusingPolicy returns a policy with a backend that refuses updates, and a
+// function that asks the policy to update the container with the CPU request.
+// The function returns how many updates have reached the backend.
+func refusingPolicy(t *testing.T) (p Policy, backend *updateBackend, update func(id, cpu string) int) {
+	t.Helper()
+	backend = &updateBackend{err: errors.New("no room")}
+	p = &policy{
+		active:  backend,
+		cache:   noContainers{},
+		system:  noSystem{},
+		refused: map[string]refusedUpdate{},
+	}
+	update = func(id, cpu string) int {
+		err := p.UpdateResources(&pendingUpdate{id: id, cpu: cpu})
+		if err != backend.err {
+			t.Fatalf("UpdateResources(%s, %s) returned %v, want the error of the backend", id, cpu, err)
+		}
+		return backend.updates
+	}
+	return p, backend, update
+}
+
+func TestRefusedUpdateIsRemembered(t *testing.T) {
+	_, _, update := refusingPolicy(t)
+
+	if got := update("c0", "2"); got != 1 {
+		t.Fatalf("the backend got %d updates, want 1", got)
+	}
+	// The same requirements in other units are the same update.
+	if got := update("c0", "2000m"); got != 1 {
+		t.Errorf("a repeated update reached the backend")
+	}
+	if got := update("c0", "3"); got != 2 {
+		t.Errorf("another update of the container did not reach the backend")
+	}
+	// Refusing another container does not make the policy forget c0.
+	if got := update("c1", "3"); got != 3 {
+		t.Errorf("the update of another container did not reach the backend")
+	}
+	if got := update("c0", "3"); got != 3 {
+		t.Errorf("a repeated update reached the backend after a refusal of another container")
+	}
+}
+
+func TestRefusedUpdateIsForgotten(t *testing.T) {
+	c := &pendingUpdate{id: "c1", cpu: "1"}
+	for name, change := range map[string]func(p Policy, backend *updateBackend){
+		"an accepted update": func(p Policy, backend *updateBackend) {
+			backend.err = nil
+			_ = p.UpdateResources(c)
+		},
+		"reconfiguration":     func(p Policy, _ *updateBackend) { _ = p.Reconfigure(nil) },
+		"synchronization":     func(p Policy, _ *updateBackend) { _ = p.Sync(nil, nil) },
+		"allocation":          func(p Policy, _ *updateBackend) { _ = p.AllocateResources(c) },
+		"release":             func(p Policy, _ *updateBackend) { _ = p.ReleaseResources(c) },
+		"claim allocation":    func(p Policy, _ *updateBackend) { _, _ = p.AllocateClaim(nil, nil) },
+		"claim release":       func(p Policy, _ *updateBackend) { _ = p.ReleaseClaim("uid", false) },
+		"a call of the owner": func(p Policy, _ *updateBackend) { p.ForgetRefusedUpdates() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, backend, update := refusingPolicy(t)
+			err := backend.err
+			update("c0", "2")
+			if got := update("c0", "2"); got != 1 {
+				t.Fatalf("a repeated update reached the backend")
+			}
+			change(p, backend)
+			backend.err = err
+			before := backend.updates
+			if got := update("c0", "2"); got != before+1 {
+				t.Errorf("the update did not reach the backend after %s", name)
+			}
+		})
 	}
 }

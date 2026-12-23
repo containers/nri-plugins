@@ -224,8 +224,9 @@ type Grant interface {
 	AddTimer(*time.Timer)
 	// StopTimer stops a cold start timer.
 	StopTimer()
-	// ClearTimer clears the cold start timer pointer.
-	ClearTimer()
+	// ClearTimer clears the cold start timer pointer and returns the
+	// timer, which keeps running.
+	ClearTimer() *time.Timer
 }
 
 // Score represents how well a supply can satisfy a request.
@@ -1745,8 +1746,8 @@ func (cg *grant) StopTimer() {
 	}
 }
 
-func (cg *grant) ClearTimer() {
-	if cg.coldStartTimer != nil {
-		cg.coldStartTimer = nil
-	}
+func (cg *grant) ClearTimer() *time.Timer {
+	timer := cg.coldStartTimer
+	cg.coldStartTimer = nil
+	return timer
 }

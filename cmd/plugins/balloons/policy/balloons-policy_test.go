@@ -20,8 +20,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/containers/nri-plugins/pkg/resmgr/cache"
 	policy "github.com/containers/nri-plugins/pkg/resmgr/policy"
+	harness "github.com/containers/nri-plugins/pkg/testutils/e2eish"
 )
 
 func TestChangesBalloons(t *testing.T) {
@@ -244,5 +247,145 @@ func TestNoDRAClaims(t *testing.T) {
 	}
 	if _, err := p.Claims(); !errors.Is(err, policy.ErrNoDRAClaims) {
 		t.Errorf("Claims() returned %v, expected %v", err, policy.ErrNoDRAClaims)
+	}
+}
+
+// TestCompositeResizeFailureChangesNothing checks that a composite balloon
+// whose second component gets no CPUs leaves everything as it was: its first
+// component, the free CPUs, their CPU class, and the idle CPUs which another
+// balloon shares.
+func TestCompositeResizeFailureChangesNothing(t *testing.T) {
+	s := harness.NewScript(t, e2eishPlugin)
+	s.Launch(testTopology, testBaseConfig, cpuClasses, `
+config:
+  balloonTypes:
+  - name: filler
+  - name: sharer
+    shareIdleCPUsInSame: system
+  - name: part
+    cpuClass: fast
+  - name: both
+    components:
+    - balloonType: part
+    - balloonType: part
+`)
+	for _, balloonType := range []string{"both", "filler", "sharer"} {
+		s.CreateGuaranteed(harness.PodSpec{CPU: "1", Annotations: map[string]string{balloonKey: balloonType}})
+	}
+	h := s.Harness()
+	p := h.Policy.(*balloons)
+	both, filler := p.balloonByContainer(h.Ctrs["pod0c0"]), p.balloonByContainer(h.Ctrs["pod1c0"])
+
+	// The last free CPU is enough for the first component only.
+	require.NoError(t, p.resizeBalloon(filler, (filler.Cpus.Size()+p.freeCpus.Size()-1)*1000))
+	before := dumpState(p)
+	require.Error(t, p.resizeBalloon(both, 4000))
+	require.Equal(t, before, dumpState(p))
+}
+
+// TestPinningLeavesCPUSharesAlone checks that the policy leaves the CPU
+// shares of a container to the kubelet, when it allocates the container and
+// when it pins the container again because another one joins its balloon.
+func TestPinningLeavesCPUSharesAlone(t *testing.T) {
+	s := harness.NewScript(t, e2eishPlugin)
+	s.Launch(testTopology, testBaseConfig, `
+config:
+  balloonTypes:
+  - name: flex
+`)
+	s.CreateGuaranteed(harness.PodSpec{CPU: "1", Annotations: map[string]string{balloonKey: "flex"}})
+	c := s.Harness().Ctrs["pod0c0"]
+	cpu := c.GetPendingAdjustment().GetLinux().GetResources().GetCpu()
+	require.NotEmpty(t, cpu.GetCpus(), "the policy did not pin pod0c0")
+	require.Nil(t, cpu.GetShares(), "the policy set the CPU shares of pod0c0 at its creation")
+
+	s.CreateGuaranteed(harness.PodSpec{CPU: "1", Annotations: map[string]string{balloonKey: "flex"}})
+	require.Len(t, s.CPUs("pod0c0"), 2, "pod1c0 did not join the balloon of pod0c0")
+	cpu = c.PeekPendingUpdate().GetLinux().GetResources().GetCpu()
+	require.NotEmpty(t, cpu.GetCpus(), "the policy did not pin pod0c0 again")
+	require.Nil(t, cpu.GetShares(), "the policy set the CPU shares of pod0c0 when it pinned it again")
+}
+
+// TestNewBalloonTooSmallIsUndone checks that a new balloon which turns out
+// too small for a container gives its CPUs back as they were: free, and
+// shared as idle CPUs with the balloons which share them.
+func TestNewBalloonTooSmallIsUndone(t *testing.T) {
+	s := harness.NewScript(t, e2eishPlugin)
+	s.Launch(testTopology, testBaseConfig, `
+config:
+  balloonTypes:
+  - name: sharer
+    shareIdleCPUsInSame: system
+  - name: fixed2
+    minCPUs: 2
+    maxCPUs: 2
+`)
+	s.CreateGuaranteed(harness.PodSpec{CPU: "1", Annotations: map[string]string{balloonKey: "sharer"}})
+	before := s.CPUs("pod0c0")
+	require.Greater(t, len(before), 1, "pod0c0 does not share idle CPUs")
+
+	// A new fixed2 balloon takes 2 CPUs before it turns out too small.
+	s.CreateGuaranteed(harness.PodSpec{CPU: "3", Annotations: map[string]string{balloonKey: "fixed2"}})
+	require.NotContains(t, s.Harness().Running(), "pod1c0", "pod1c0 got CPUs although it does not fit")
+	require.Equal(t, before, s.CPUs("pod0c0"), "the failed allocation changed the shared idle CPUs")
+
+	// The CPUs are free: a balloon of all the free CPUs takes them.
+	s.CreateGuaranteed(harness.PodSpec{CPU: "14", Annotations: map[string]string{balloonKey: "sharer"}})
+	require.Len(t, s.CPUs("pod2c0"), 15)
+}
+
+// TestNewCompositeBalloonFailureIsUndone checks that a new composite balloon
+// which cannot get its CPUs leaves everything as it was: the free CPUs,
+// their CPU class, and the idle CPUs which another balloon shares.
+func TestNewCompositeBalloonFailureIsUndone(t *testing.T) {
+	for _, tc := range []struct {
+		name, balloonType string
+		freeCpus          int
+	}{
+		// Both components need 2 CPUs when they are created.
+		{"no CPUs to create the last component", "two", 3},
+		// Every component needs 2 CPUs when the balloon gets its MinCpus.
+		{"no CPUs to resize the last component", "three", 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := harness.NewScript(t, e2eishPlugin)
+			s.Launch(testTopology, testBaseConfig, cpuClasses, `
+config:
+  balloonTypes:
+  - name: filler
+  - name: sharer
+    shareIdleCPUsInSame: system
+  - name: part
+    cpuClass: fast
+  - name: part2
+    minCPUs: 2
+    cpuClass: fast
+  - name: two
+    components:
+    - balloonType: part2
+    - balloonType: part2
+  - name: three
+    minCPUs: 4
+    components:
+    - balloonType: part
+    - balloonType: part
+    - balloonType: part
+`)
+			for _, balloonType := range []string{tc.balloonType, "filler", "sharer"} {
+				s.CreateGuaranteed(harness.PodSpec{CPU: "1", Annotations: map[string]string{balloonKey: balloonType}})
+			}
+			h := s.Harness()
+			p := h.Policy.(*balloons)
+			c, filler := h.Ctrs["pod0c0"], p.balloonByContainer(h.Ctrs["pod1c0"])
+
+			// The policy tries to create the balloon again when
+			// there are too few free CPUs for it.
+			require.NoError(t, p.ReleaseResources(c))
+			require.NoError(t, p.resizeBalloon(filler, (filler.Cpus.Size()+p.freeCpus.Size()-tc.freeCpus)*1000))
+			before := dumpState(p)
+			err := p.AllocateResources(c)
+			require.Error(t, err)
+			require.Equal(t, before, dumpState(p))
+		})
 	}
 }

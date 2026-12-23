@@ -379,6 +379,31 @@ func (a *Allocator) release(req *Request) error {
 	return nil
 }
 
+// Clone returns a copy of the allocator with copies of its allocations.
+// Changes of the copy and of the original do not affect each other. The
+// zones without requests are copied, too, because they take part in the
+// overcommit checks. An offer of one allocator cannot be committed to the
+// other.
+func (a *Allocator) Clone() *Allocator {
+	c := *a
+	c.requests = make(map[string]*Request, len(a.requests))
+	for id, req := range a.requests {
+		r := *req
+		c.requests[id] = &r
+	}
+	c.zones = make(map[NodeMask]*Zone, len(a.zones))
+	for nodes, zone := range a.zones {
+		z := *zone
+		z.users = make(map[string]*Request, len(zone.users))
+		for id := range zone.users {
+			z.users[id] = c.requests[id]
+		}
+		c.zones[nodes] = &z
+	}
+	c.users = maps.Clone(a.users)
+	return &c
+}
+
 func (a *Allocator) reset() {
 	a.zones = make(map[NodeMask]*Zone)
 	a.users = make(map[string]NodeMask)

@@ -266,6 +266,11 @@ func (m *resmgr) RequestShutdown(reason string) {
 
 // UpdateContainers pushes the pending container updates to the runtime.
 func (m *resmgr) UpdateContainers() error {
+	// A policy that changes containers on its own, at the end of a cold
+	// start for instance, can make a refused update possible.
+	m.Lock()
+	m.policy.ForgetRefusedUpdates()
+	m.Unlock()
 	return m.nri.pushPendingUpdates()
 }
 

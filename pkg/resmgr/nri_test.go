@@ -83,6 +83,12 @@ func newTestUpdate(t *testing.T, stub *testStub) (*resmgr, cache.Container) {
 	if err := os.Mkdir(cacheDir, 0700); err != nil {
 		t.Fatalf("failed to create cache directory: %v", err)
 	}
+	return newTestUpdateIn(t, stub, cacheDir)
+}
+
+// newTestUpdateIn is newTestUpdate with the cache in cacheDir.
+func newTestUpdateIn(t *testing.T, stub *testStub, cacheDir string) (*resmgr, cache.Container) {
+	t.Helper()
 
 	cch, err := cache.NewCache(cache.Options{CacheDir: cacheDir})
 	if err != nil {

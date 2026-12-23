@@ -291,6 +291,14 @@ func (p *balloons) AllocateResources(c cache.Container) error {
 	defer p.commitCpuClasses()
 	defer p.applyIrqAffinities()
 
+	return p.allocateResources(c)
+}
+
+// allocateResources assigns a container to a balloon, which it inflates or
+// creates for the container if needed. It returns an error if no balloon can
+// take the container. Unlike AllocateResources, it leaves the CPU classes
+// uncommitted, so that a caller can undo it.
+func (p *balloons) allocateResources(c cache.Container) error {
 	if c.PreserveCpuResources() {
 		log.Infof("not handling resources of container %s, preserving CPUs %q and memory %q", c.PrettyName(), c.GetCpusetCpus(), c.GetCpusetMems())
 		return nil
@@ -348,6 +356,14 @@ func (p *balloons) ReleaseResources(c cache.Container) error {
 	defer p.commitCpuClasses()
 	defer p.applyIrqAffinities()
 
+	return p.releaseResources(c)
+}
+
+// releaseResources removes a container from its balloon, which it deflates,
+// or frees if the container was the last one in it. It returns an error if
+// the balloon cannot be deflated. Unlike ReleaseResources, it leaves the CPU
+// classes uncommitted, so that a caller can undo it.
+func (p *balloons) releaseResources(c cache.Container) error {
 	log.Debugf("releasing container %s...", c.PrettyName())
 	if bln := p.balloonByContainer(c); bln != nil {
 		p.dismissContainer(c, bln)
@@ -376,8 +392,16 @@ func (p *balloons) ReleaseResources(c cache.Container) error {
 	return nil
 }
 
-// UpdateResources is a resource allocation update request for this policy.
+// UpdateResources makes room for the new CPU request of a container, which
+// its pending resource update has. A request which shrinks or still fits in
+// the balloon of the container is always accepted. A request which grows
+// gets room in the inflated balloon or else in another balloon. If there is
+// no room, UpdateResources changes nothing and returns an error.
 func (p *balloons) UpdateResources(c cache.Container) error {
+	oldRequests := c.GetResourceRequirements().Requests
+	oldReq := int(oldRequests.Cpu().MilliValue())
+	newReq := p.containerRequestedMilliCpus(c.GetID())
+
 	irq.BlockWrites()
 	defer irq.UnblockWrites()
 	p.BlockMeters()
@@ -385,7 +409,85 @@ func (p *balloons) UpdateResources(c cache.Container) error {
 	defer p.commitCpuClasses()
 	defer p.applyIrqAffinities()
 
-	log.Debugf("(not) updating container %s...", c.PrettyName())
+	bln := p.balloonByContainer(c)
+	if bln == nil || newReq == oldReq {
+		log.Debugf("nothing to do for container %s: it is in no balloon or its CPU request is the same", c.PrettyName())
+		return nil
+	}
+
+	what := fmt.Sprintf("in-place resize of container %s from %d to %d mCPU", c.PrettyName(), oldReq, newReq)
+	// requestedMilliCpus sees the new request of the container. A balloon
+	// with containers has at least one CPU.
+	wanted := max(1, p.requestedMilliCpus(bln))
+	switch {
+	case newReq < oldReq:
+		if err := p.resizeBalloon(bln, wanted); err != nil {
+			log.Warnf("%s: failed to deflate balloon %s: %v", what, bln.PrettyName(), err)
+		} else {
+			log.Infof("%s: shrinks in balloon %s", what, bln)
+		}
+	case bln.AvailMilliCpus() >= wanted:
+		log.Infof("%s: fits in balloon %s", what, bln)
+	default:
+		if err := p.growContainer(c, bln, what, wanted); err != nil {
+			err = balloonsError("cannot resize container %s from %d to %d mCPU: it does not fit in balloon %s and no other balloon can take it: %w",
+				c.PrettyName(), oldReq, newReq, bln.PrettyName(), err)
+			log.Warnf("in-place resize refused: %v", err)
+			return err
+		}
+	}
+	return nil
+}
+
+// growContainer makes room for the grown CPU request of container c of
+// balloon bln, where the CPU requests of all containers are wanted mCPU. It
+// inflates the balloon, or else it moves the container to another balloon
+// the way it assigns a new container. If neither works, it restores the
+// state of the policy and returns an error. what describes the resize in log
+// messages.
+func (p *balloons) growContainer(c cache.Container, bln *Balloon, what string, wanted int) error {
+	restore := p.saveState()
+
+	// Inflate the balloon if it can grow enough.
+	if bln.MaxAvailMilliCpus(p.freeCpus) >= wanted {
+		err := p.resizeBalloon(bln, wanted)
+		if err == nil && bln.AvailMilliCpus() >= wanted {
+			log.Infof("%s: inflated balloon %s", what, bln)
+			return nil
+		}
+		log.Debugf("%s: failed to inflate balloon %s (error: %v)", what, bln, err)
+		restore()
+	}
+
+	// Move the container. Releasing it first lets its new balloon use the
+	// CPUs which its old balloon gives up.
+	err := p.releaseResources(c)
+	if err == nil {
+		err = p.allocateResources(c)
+	}
+	if err == nil {
+		err = p.checkMoved(c)
+	}
+	if err != nil {
+		restore()
+		return err
+	}
+	log.Infof("%s: moved from balloon %s to %s", what, bln.PrettyName(), p.balloonByContainer(c))
+	return nil
+}
+
+// checkMoved returns an error if the container is not in a balloon with room
+// for its CPU request. An empty balloon takes any container without a
+// capacity check, and a composite balloon can get fewer CPUs than it
+// promised.
+func (p *balloons) checkMoved(c cache.Container) error {
+	bln := p.balloonByContainer(c)
+	if bln == nil {
+		return balloonsError("container %s was not assigned to any balloon", c.PrettyName())
+	}
+	if p.freeMilliCpus(bln) < 0 {
+		return balloonsError("balloon %s is too small", bln.PrettyName())
+	}
 	return nil
 }
 
@@ -790,16 +892,23 @@ func (p *balloons) chooseBalloonDef(c cache.Container) (*BalloonDef, error) {
 	return p.defaultBalloonDef, nil
 }
 
+// effectiveRequirements returns the requirements of the pending resource
+// update of a container if it has one, else the requirements of the
+// container.
+func effectiveRequirements(c cache.Container) corev1.ResourceRequirements {
+	if res, ok := c.GetResourceUpdates(); ok {
+		return res
+	}
+	return c.GetResourceRequirements()
+}
+
 func (p *balloons) containerRequestedMilliCpus(contID string) int {
 	cont, ok := p.cch.LookupContainer(contID)
 	if !ok {
 		return 0
 	}
-	reqCpu, ok := cont.GetResourceRequirements().Requests[corev1.ResourceCPU]
-	if !ok {
-		return 0
-	}
-	return int(reqCpu.MilliValue())
+	res := effectiveRequirements(cont)
+	return int(res.Requests.Cpu().MilliValue())
 }
 
 func (p *balloons) containerLimitedMilliCpus(contID string) int {
@@ -807,11 +916,8 @@ func (p *balloons) containerLimitedMilliCpus(contID string) int {
 	if !ok {
 		return 0
 	}
-	reqCpu, ok := cont.GetResourceRequirements().Limits[corev1.ResourceCPU]
-	if !ok {
-		return 0
-	}
-	return int(reqCpu.MilliValue())
+	res := effectiveRequirements(cont)
+	return int(res.Limits.Cpu().MilliValue())
 }
 
 // requestedMilliCpus sums up and returns CPU requests of all
@@ -1343,26 +1449,19 @@ func (p *balloons) fillableBalloonInstances(blnDef *BalloonDef, fm FillMethod, c
 			}
 			return nil, nil
 		}
+		// A new balloon can already take CPUs (MinCPUs > 0), which
+		// other balloons then no longer share as idle CPUs. undo
+		// restores everything if the new balloon cannot be used after
+		// all.
+		undo := p.saveState()
 		newBln, err := p.newBalloon(blnDef, false, c)
 		if err != nil {
+			undo()
 			if fm == FillNewBalloonMust {
 				return nil, err
 			}
 			return nil, nil
 		}
-		// newBln may already have CPUs allocated for it. If
-		// we notice that the new balloon fill method cannot
-		// be used after all, collect steps to undo() new
-		// balloon creation.
-		undoFuncs := []func(){}
-		undo := func() {
-			for _, undoFunc := range undoFuncs {
-				undoFunc()
-			}
-		}
-		undoFuncs = append(undoFuncs, func() {
-			p.freeCpus = p.freeCpus.Union(newBln.Cpus)
-		})
 		if newBln.MaxAvailMilliCpus(p.freeCpus) < reqMilliCpus {
 			// New balloon cannot be inflated to fit new
 			// container. Release its CPUs if already
@@ -1379,9 +1478,6 @@ func (p *balloons) fillableBalloonInstances(blnDef *BalloonDef, fm FillMethod, c
 		// Make the existence of the new balloon official by
 		// adding it to the balloons slice.
 		p.balloons = append(p.balloons, newBln)
-		undoFuncs = append(undoFuncs, func() {
-			p.balloons = p.balloons[:len(p.balloons)-1]
-		})
 		// If the new balloon already has CPUs, there is some
 		// housekeeping to do.
 		if newBln.Cpus.Size() > 0 {
@@ -2492,19 +2588,16 @@ func (p *balloons) closestMems(cpus cpuset.CPUSet) idset.IDSet {
 	return idset.NewIDSet(p.memAllocator.CPUSetAffinity(cpus).Slice()...)
 }
 
-// resizeCompositeBalloon changes the CPUs allocated for all sub-components
+// resizeCompositeBalloon changes the CPUs allocated for all sub-components.
+// If a component cannot be resized, the composite balloon and everything
+// else is as it was.
 func (p *balloons) resizeCompositeBalloon(bln *Balloon, newMilliCpus int) error {
-	origFreeCpus := p.freeCpus.Clone()
-	origCompBlnsCpus := []cpuset.CPUSet{}
+	restore := p.saveState()
 	newMilliCpusPerComponent := newMilliCpus / len(bln.components)
 	blnCpus := cpuset.New()
 	for _, compBln := range bln.components {
-		origCompBlnsCpus = append(origCompBlnsCpus, compBln.Cpus.Clone())
 		if err := p.resizeBalloon(compBln, newMilliCpusPerComponent); err != nil {
-			p.freeCpus = origFreeCpus
-			for i, origCompBlnCpus := range origCompBlnsCpus {
-				bln.components[i].Cpus = origCompBlnCpus
-			}
+			restore()
 			return balloonsError("resize composite balloon %s: %w", bln.PrettyName(), err)
 		}
 		blnCpus = blnCpus.Union(compBln.Cpus)
@@ -2768,7 +2861,12 @@ func (p *balloons) assignContainer(c cache.Container, bln *Balloon) {
 	bln.PodIDs[podID] = append(bln.PodIDs[podID], c.GetID())
 	bln.updateGroups(c, 1)
 	p.updatePinning(bln)
-	p.applyProcessProperties(c, bln)
+	// The runtime takes scheduling parameters only when it creates a
+	// container. A container that moves to another balloon keeps the
+	// parameters it has.
+	if c.GetState() == cache.ContainerStateCreating {
+		p.applyProcessProperties(c, bln)
+	}
 }
 
 // dismissContainer removes a container from a balloon
@@ -2791,11 +2889,9 @@ func (p *balloons) dismissContainer(c cache.Container, bln *Balloon) {
 func (p *balloons) pinCpuMem(c cache.Container, cpus cpuset.CPUSet, mems idset.IDSet, memTypeMask libmem.TypeMask, blnDefPinMemory *bool) {
 	if p.bpoptions.PinCPU == nil || *p.bpoptions.PinCPU {
 		log.Debugf("  - pinning %s to cpuset: %s", c.PrettyName(), cpus)
+		// The kubelet sets the CPU shares of a container when it creates
+		// and resizes the container, so they are left alone here.
 		c.SetCpusetCpus(cpus.String())
-		if reqCpu, ok := c.GetResourceRequirements().Requests[corev1.ResourceCPU]; ok {
-			mCpu := int(reqCpu.MilliValue())
-			c.SetCPUShares(int64(cache.MilliCPUToShares(int64(mCpu))))
-		}
 	}
 	// Start from policy-level PinMemory...
 	pinMemory := p.bpoptions.PinMemory == nil || *p.bpoptions.PinMemory
@@ -2894,10 +2990,7 @@ func parseIDSet(mems string) (idset.IDSet, error) {
 }
 
 func getMemoryLimit(c cache.Container) int64 {
-	res, ok := c.GetResourceUpdates()
-	if !ok {
-		res = c.GetResourceRequirements()
-	}
+	res := effectiveRequirements(c)
 
 	if limit, ok := res.Limits[corev1.ResourceMemory]; ok {
 		return limit.Value()

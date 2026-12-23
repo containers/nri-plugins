@@ -702,6 +702,80 @@ spec:
     e2eish-mark resize namespace="${namespace:-default}" name="$pod" container="$ctr" cpu="$cpu"
 }
 
+resize-state() { # script API
+    # Usage: resize-state POD CONTAINER
+    #
+    # Print the CPU limit which the kubelet reports for CONTAINER of POD,
+    # followed by the in-place resize conditions of POD with their reasons,
+    # like "4 PodResizeInProgress:Error".
+    #
+    # POD is read in $namespace, as create creates it there.
+    local pod=$1 ctr=$2
+    local ns=""
+    [ -z "${namespace:-}" ] || ns="-n $namespace"
+
+    vm-command-q "kubectl get pod $pod $ns -o jsonpath='{.status.containerStatuses[?(@.name==\"$ctr\")].resources.limits.cpu}{range .status.conditions[?(@.type==\"PodResizePending\")]} {.type}:{.reason}{end}{range .status.conditions[?(@.type==\"PodResizeInProgress\")]} {.type}:{.reason}{end}'"
+}
+
+wait-resize-state() { # script API
+    # Usage: wait-resize-state POD CONTAINER STATE [MESSAGE]
+    #
+    # Wait until resize-state POD CONTAINER prints STATE, 60 seconds at
+    # most. Fail the test with MESSAGE if it does not. That is time enough for
+    # the kubelet to retry a refused resize.
+    #
+    # Example: wait until the resize to 4 CPUs has succeeded:
+    #   wait-resize-state pod0 pod0c0 4
+    local pod=$1 ctr=$2 state=$3 msg=$4
+    retry-until --timeout 60 --message "$ctr of $pod in resize state \"$state\"" \
+        '[ "$(resize-state "$pod" "$ctr")" == "$state" ]' ||
+        error "${msg:-$ctr of $pod is in resize state \"$(resize-state "$pod" "$ctr")\", expected \"$state\"}"
+}
+
+retry-refused-resize() { # script API
+    # Usage: retry-refused-resize POD [COUNT]
+    #
+    # Wait until the policy has refused the resize of POD COUNT more times, 3
+    # by default, and make the kubelet retry it at once each time. Fail the
+    # test if the policy does not refuse a retry.
+    #
+    # The kubelet synchronizes a pod when its labels change, and retries the
+    # resize then. Its log tells that the plugin refused the resize. The label
+    # is removed in the end.
+    local pod=$1 count=${2:-3} since i refusals
+    since=$(vm-command-q "date +%s.%N")
+    refusals="journalctl -u kubelet -o cat --since @$since |
+                  grep 'Error syncing pod.*failed to update resources.*pod=\"${namespace:-default}/$pod\"'"
+    for i in $(seq "$count"); do
+        vm-command "kubectl label pod $pod -n ${namespace:-default} --overwrite resize-retry=$i" ||
+            command-error "failed to label $pod"
+        retry-until --message "the policy to refuse retry $i of the resize of $pod" \
+            '[ "$(vm-command-q "$refusals | wc -l")" -ge "$i" ]' ||
+            error "the policy did not refuse retry $i of the resize of $pod"
+    done
+    vm-command "kubectl label pod $pod -n ${namespace:-default} resize-retry-" ||
+        command-error "failed to remove the label of $pod"
+}
+
+container-cgroup() { # script API
+    # Usage: container-cgroup POD CONTAINER FILE
+    #
+    # Print FILE of the cgroup of CONTAINER of POD, for instance cpu.max, as
+    # the container reads it.
+    vm-command-q "kubectl exec $1 -c $2 -- cat /sys/fs/cgroup/$3"
+}
+
+verify-cpu-max() { # script API
+    # Usage: verify-cpu-max POD CONTAINER CPUS
+    #
+    # Fail the test unless the CFS quota of CONTAINER of POD is CPUS whole
+    # CPUs.
+    local pod=$1 ctr=$2 cpus=$3 max
+    max=$(container-cgroup "$pod" "$ctr" cpu.max)
+    [ "$max" == "$(( cpus * 100000 )) 100000" ] ||
+        error "$ctr of $pod has cpu.max \"$max\", expected a quota of $cpus CPUs"
+}
+
 
 ###
 ### Scheduling

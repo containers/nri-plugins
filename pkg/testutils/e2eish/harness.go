@@ -84,6 +84,13 @@ type Harness struct {
 	Ctrs       map[string]cache.Container // live containers by name
 	specs      map[string]CtrSpec         // containers by name, for restarts
 	ctrCnt     int                        // makes container IDs unique
+	refused    []resize                   // refused resizes, oldest first
+}
+
+// resize is an in-place resize of a container of a pod.
+type resize struct {
+	pod, name string
+	res       Resources
 }
 
 // Resources are the resources of a container, as the kubelet gives them.
@@ -219,6 +226,7 @@ func (h *Harness) launch(cfg any) error {
 	h.Pods = map[string]cache.Pod{}
 	h.Ctrs = map[string]cache.Container{}
 	h.specs = map[string]CtrSpec{}
+	h.refused = nil
 	return nil
 }
 
@@ -358,28 +366,93 @@ func (h *Harness) Spec(name string) CtrSpec {
 
 // ResizeContainer does what the resource manager does for UpdateContainer: it
 // gives a container of a pod the resources of an in-place resize, and has the
-// policy update what it allocated when they really changed.
-func (h *Harness) ResizeContainer(pod, name string, res Resources) {
+// policy update what it allocated when they really changed. It returns the
+// error of the policy if the policy refuses the resize. The harness then
+// tries the resize again after later steps which change allocations, the way
+// the kubelet retries a resize the runtime failed, until it succeeds or a
+// newer resize of the container replaces it.
+func (h *Harness) ResizeContainer(pod, name string, res Resources) error {
 	h.T.Helper()
 
 	p, ok := h.Pods[pod]
 	require.True(h.T, ok, "no pod %s to resize", pod)
-	var c cache.Container
-	for _, ctr := range p.GetContainers() {
-		if ctr.GetName() == name {
-			c = ctr
-			break
+	c, ok := podContainer(p, name)
+	require.True(h.T, ok, "no container %s of pod %s to resize", name, pod)
+
+	h.refused = slices.DeleteFunc(h.refused, func(r resize) bool {
+		return r.pod == pod && r.name == name
+	})
+	Log.Infof("===== resize %s/%s", pod, name)
+	err := h.resize(c, res)
+	if err != nil {
+		Log.Infof("===== resize of %s/%s refused: %v", pod, name, err)
+		h.refused = append(h.refused, resize{pod: pod, name: name, res: res})
+	}
+	h.retryRefused()
+	return err
+}
+
+// podContainer returns the container of a pod with the name.
+func podContainer(p cache.Pod, name string) (cache.Container, bool) {
+	for _, c := range p.GetContainers() {
+		if c.GetName() == name {
+			return c, true
 		}
 	}
-	require.NotNil(h.T, c, "no container %s of pod %s to resize", name, pod)
+	return nil, false
+}
 
-	Log.Infof("===== resize %s/%s", pod, name)
+// resize updates the resources of a container, and returns the error of the
+// policy if it refuses the update. A refused update leaves the container as
+// it was.
+func (h *Harness) resize(c cache.Container, res Resources) error {
+	h.T.Helper()
+
 	h.Owner.Lock()
 	defer h.Owner.Unlock()
+	restore := c.SaveResources()
 	if !c.SetResourceUpdates(nriResources(res)) {
-		return
+		return nil
 	}
-	require.NoError(h.T, h.Policy.UpdateResources(c), "failed to update %s", name)
+	restoreUnchanged := cache.SaveResourcesOfOthers(h.Cache, c)
+	if err := h.Policy.UpdateResources(c); err != nil {
+		restore()
+		restoreUnchanged()
+		return err
+	}
+	c.CommitResourceUpdates()
+	return nil
+}
+
+// retryRefused tries the refused resizes again, oldest first, until a round
+// has no success, because one success can make room for another.
+func (h *Harness) retryRefused() {
+	h.T.Helper()
+
+	for {
+		before := len(h.refused)
+		h.refused = slices.DeleteFunc(h.refused, h.retry)
+		if len(h.refused) == before {
+			return
+		}
+	}
+}
+
+// retry tries a refused resize again. It returns true if the resize
+// succeeded, or if its container is gone and nothing is left to resize.
+func (h *Harness) retry(r resize) bool {
+	h.T.Helper()
+
+	p, ok := h.Pods[r.pod]
+	if !ok {
+		return true
+	}
+	c, ok := podContainer(p, r.name)
+	if !ok || c.GetState() != cache.ContainerStateRunning {
+		return true
+	}
+	Log.Infof("===== retry resize %s/%s", r.pod, r.name)
+	return h.resize(c, r.res) == nil
 }
 
 // StopContainer does what the resource manager does for StopContainer and
@@ -411,6 +484,7 @@ func (h *Harness) DeletePods(names ...string) {
 		h.Cache.DeletePod(pod.GetID())
 		delete(h.Pods, name)
 	}
+	h.retryRefused()
 }
 
 // Running gives the names of the running containers, sorted.
@@ -471,6 +545,7 @@ func (h *Harness) CreateFromPod(ns string, pod *corev1.Pod, cdiDevices map[strin
 			Log.Warnf("===== %s failed: %v", c.Name, err)
 		}
 	}
+	h.retryRefused()
 }
 
 // PrepareClaim does what the resource manager does for a claim the kubelet
