@@ -2242,3 +2242,718 @@ config:
 	s.DeletePods("kube-system", "pod0")
 	s.DeleteAllPodsIn("reserved")
 }
+
+// TestE2eishGenN4c16Test26InPlaceResize is n4c16/test26-in-place-resize.
+func TestE2eishGenN4c16Test26InPlaceResize(t *testing.T) {
+	const config = `
+config:
+  balloonTypes:
+  - maxCPUs: 4
+    minCPUs: 4
+    name: fixed4
+  - name: dynamic
+  - maxBalloons: 1
+    maxCPUs: 3
+    name: single
+  - maxCPUs: 4
+    name: upto4
+  instrumentation:
+    httpEndpoint: :8891
+    prometheusExport: true
+  log:
+    debug:
+    - policy
+  pinMemory: true
+  reservedResources:
+    cpu: 1000m
+`
+
+	s := harness.NewScript(t, e2eishPlugin)
+	s.Launch(genN4c16, genN4c16BaseConfig, config)
+	s.SyncWithRuntimePods(genN4c16Pods...)
+	s.CreateGuaranteed(harness.PodSpec{
+		Annotations: map[string]string{"balloon.balloons.resource-policy.nri.io": "fixed4"},
+	})
+	s.CreateGuaranteed(harness.PodSpec{
+		Annotations: map[string]string{"balloon.balloons.resource-policy.nri.io": "fixed4"},
+	})
+	require.Len(t, s.CPUs("pod0c0"), 4)
+	require.Equal(t, s.CPUs("pod1c0"), s.CPUs("pod0c0"))
+	s.ResizeContainer("default", "pod0", "pod0c0", harness.Resources{CPUReq: 2000, CPULim: 2000})
+	require.Equal(t, s.CPUIDs(8, 9, 10, 11), s.CPUs("pod0c0"))
+	require.Equal(t, s.CPUIDs(8, 9, 10, 11), s.CPUs("pod1c0"))
+	require.Equal(t, s.NodeIDs(2), s.Mems("pod0c0"))
+	require.Equal(t, s.NodeIDs(2), s.Mems("pod1c0"))
+	s.ResizeContainer("default", "pod0", "pod0c0", harness.Resources{CPUReq: 4000, CPULim: 4000})
+	require.Len(t, s.CPUs("pod0c0"), 4)
+	require.Len(t, s.CPUs("pod1c0"), 4)
+	harness.RequireDisjoint(t, s.CPUs("pod0c0"), s.CPUs("pod1c0"))
+	require.Equal(t, s.CPUIDs(8, 9, 10, 11), s.CPUs("pod1c0"))
+	require.Equal(t, s.NodeIDs(2), s.Mems("pod1c0"))
+	s.ResizeContainer("default", "pod0", "pod0c0", harness.Resources{CPUReq: 5000, CPULim: 5000})
+	require.Equal(t, s.CPUIDs(4, 5, 6, 7), s.CPUs("pod0c0"))
+	require.Equal(t, s.CPUIDs(8, 9, 10, 11), s.CPUs("pod1c0"))
+	require.Equal(t, s.NodeIDs(1), s.Mems("pod0c0"))
+	require.Equal(t, s.NodeIDs(2), s.Mems("pod1c0"))
+	s.ResizeContainer("default", "pod0", "pod0c0", harness.Resources{CPUReq: 4000, CPULim: 4000})
+	require.Equal(t, s.CPUIDs(4, 5, 6, 7), s.CPUs("pod0c0"))
+	require.Equal(t, s.CPUIDs(8, 9, 10, 11), s.CPUs("pod1c0"))
+	require.Equal(t, s.NodeIDs(1), s.Mems("pod0c0"))
+	require.Equal(t, s.NodeIDs(2), s.Mems("pod1c0"))
+	s.ResizeContainer("default", "pod0", "pod0c0", harness.Resources{CPUReq: 1000, CPULim: 1000})
+	s.CreateGuaranteed(harness.PodSpec{
+		CPU:         "3",
+		Annotations: map[string]string{"balloon.balloons.resource-policy.nri.io": "fixed4"},
+	})
+	require.Len(t, s.CPUs("pod0c0"), 4)
+	require.Len(t, s.CPUs("pod1c0"), 4)
+	require.Equal(t, s.CPUs("pod2c0"), s.CPUs("pod1c0"))
+	harness.RequireDisjoint(t, s.CPUs("pod0c0"), s.CPUs("pod1c0"))
+	s.ResizeContainer("default", "pod1", "pod1c0", harness.Resources{CPUReq: 2000, CPULim: 2000})
+	require.Len(t, s.CPUs("pod0c0"), 4)
+	require.Equal(t, s.CPUs("pod1c0"), s.CPUs("pod0c0"))
+	require.Len(t, s.CPUs("pod2c0"), 4)
+	harness.RequireDisjoint(t, s.CPUs("pod0c0"), s.CPUs("pod2c0"))
+	require.Equal(t, s.CPUIDs(4, 5, 6, 7), s.CPUs("pod0c0"))
+	require.Equal(t, s.CPUIDs(8, 9, 10, 11), s.CPUs("pod2c0"))
+	require.Equal(t, s.NodeIDs(1), s.Mems("pod0c0"))
+	require.Equal(t, s.NodeIDs(2), s.Mems("pod2c0"))
+	s.CreateGuaranteed(harness.PodSpec{
+		Annotations: map[string]string{"balloon.balloons.resource-policy.nri.io": "dynamic"},
+	})
+	require.Len(t, s.CPUs("pod3c0"), 1)
+	require.Len(t, s.CPUs("pod0c0"), 4)
+	require.Equal(t, s.CPUs("pod1c0"), s.CPUs("pod0c0"))
+	require.Len(t, s.CPUs("pod2c0"), 4)
+	harness.RequireDisjoint(t, s.CPUs("pod3c0"), s.CPUs("pod0c0"), s.CPUs("pod2c0"))
+	s.ResizeContainer("default", "pod3", "pod3c0", harness.Resources{CPUReq: 3000, CPULim: 3000})
+	require.Len(t, s.CPUs("pod3c0"), 3)
+	require.Len(t, s.CPUs("pod0c0"), 4)
+	require.Equal(t, s.CPUs("pod1c0"), s.CPUs("pod0c0"))
+	require.Len(t, s.CPUs("pod2c0"), 4)
+	harness.RequireDisjoint(t, s.CPUs("pod3c0"), s.CPUs("pod0c0"), s.CPUs("pod2c0"))
+	require.Equal(t, s.CPUIDs(4, 5, 6, 7), s.CPUs("pod0c0"))
+	require.Equal(t, s.CPUIDs(4, 5, 6, 7), s.CPUs("pod1c0"))
+	require.Equal(t, s.CPUIDs(8, 9, 10, 11), s.CPUs("pod2c0"))
+	require.Equal(t, s.NodeIDs(1), s.Mems("pod0c0"))
+	require.Equal(t, s.NodeIDs(1), s.Mems("pod1c0"))
+	require.Equal(t, s.NodeIDs(2), s.Mems("pod2c0"))
+	s.CreateGuaranteed(harness.PodSpec{
+		Annotations: map[string]string{"balloon.balloons.resource-policy.nri.io": "dynamic"},
+	})
+	require.Len(t, s.CPUs("pod3c0"), 4)
+	require.Equal(t, s.CPUs("pod4c0"), s.CPUs("pod3c0"))
+	require.Len(t, s.CPUs("pod0c0"), 4)
+	require.Equal(t, s.CPUs("pod1c0"), s.CPUs("pod0c0"))
+	require.Len(t, s.CPUs("pod2c0"), 4)
+	harness.RequireDisjoint(t, s.CPUs("pod3c0"), s.CPUs("pod0c0"), s.CPUs("pod2c0"))
+	s.ResizeContainer("default", "pod3", "pod3c0", harness.Resources{CPUReq: 1000, CPULim: 1000})
+	require.Len(t, s.CPUs("pod3c0"), 2)
+	require.Equal(t, s.CPUs("pod4c0"), s.CPUs("pod3c0"))
+	require.Len(t, s.CPUs("pod0c0"), 4)
+	require.Equal(t, s.CPUs("pod1c0"), s.CPUs("pod0c0"))
+	require.Len(t, s.CPUs("pod2c0"), 4)
+	harness.RequireDisjoint(t, s.CPUs("pod3c0"), s.CPUs("pod0c0"), s.CPUs("pod2c0"))
+	s.ResizeContainer("default", "pod3", "pod3c0", harness.Resources{CPUReq: 7000, CPULim: 7000})
+	require.Equal(t, s.CPUIDs(4, 5, 6, 7), s.CPUs("pod0c0"))
+	require.Equal(t, s.CPUIDs(4, 5, 6, 7), s.CPUs("pod1c0"))
+	require.Equal(t, s.CPUIDs(8, 9, 10, 11), s.CPUs("pod2c0"))
+	require.Equal(t, s.CPUIDs(12, 13), s.CPUs("pod3c0"))
+	require.Equal(t, s.CPUIDs(12, 13), s.CPUs("pod4c0"))
+	require.Equal(t, s.NodeIDs(1), s.Mems("pod0c0"))
+	require.Equal(t, s.NodeIDs(1), s.Mems("pod1c0"))
+	require.Equal(t, s.NodeIDs(2), s.Mems("pod2c0"))
+	require.Equal(t, s.NodeIDs(3), s.Mems("pod3c0"))
+	require.Equal(t, s.NodeIDs(3), s.Mems("pod4c0"))
+	s.DeletePods("default", "pod2")
+	require.Len(t, s.CPUs("pod3c0"), 8)
+	require.Equal(t, s.CPUs("pod4c0"), s.CPUs("pod3c0"))
+	require.Len(t, s.CPUs("pod0c0"), 4)
+	require.Equal(t, s.CPUs("pod1c0"), s.CPUs("pod0c0"))
+	harness.RequireDisjoint(t, s.CPUs("pod3c0"), s.CPUs("pod0c0"))
+	s.ResizeContainer("default", "pod3", "pod3c0", harness.Resources{CPUReq: 1000, CPULim: 1000})
+	s.CreateGuaranteed(harness.PodSpec{
+		ContCount:   2,
+		Annotations: map[string]string{"balloon.balloons.resource-policy.nri.io": "single"},
+	})
+	s.ResizeContainer("default", "pod5", "pod5c1", harness.Resources{CPUReq: 2000, CPULim: 2000})
+	require.Len(t, s.CPUs("pod5c0"), 3)
+	require.Equal(t, s.CPUs("pod5c1"), s.CPUs("pod5c0"))
+	require.Len(t, s.CPUs("pod3c0"), 2)
+	require.Equal(t, s.CPUs("pod4c0"), s.CPUs("pod3c0"))
+	require.Len(t, s.CPUs("pod0c0"), 4)
+	require.Equal(t, s.CPUs("pod1c0"), s.CPUs("pod0c0"))
+	harness.RequireDisjoint(t, s.CPUs("pod5c0"), s.CPUs("pod3c0"), s.CPUs("pod0c0"))
+	s.ResizeContainer("default", "pod5", "pod5c0", harness.Resources{CPUReq: 2000, CPULim: 2000})
+	require.Equal(t, s.CPUIDs(4, 5, 6, 7), s.CPUs("pod0c0"))
+	require.Equal(t, s.CPUIDs(4, 5, 6, 7), s.CPUs("pod1c0"))
+	require.Equal(t, s.CPUIDs(10, 11), s.CPUs("pod3c0"))
+	require.Equal(t, s.CPUIDs(10, 11), s.CPUs("pod4c0"))
+	require.Equal(t, s.CPUIDs(12, 13, 14), s.CPUs("pod5c0"))
+	require.Equal(t, s.CPUIDs(12, 13, 14), s.CPUs("pod5c1"))
+	require.Equal(t, s.NodeIDs(1), s.Mems("pod0c0"))
+	require.Equal(t, s.NodeIDs(1), s.Mems("pod1c0"))
+	require.Equal(t, s.NodeIDs(0, 1, 2, 3), s.Mems("pod3c0"))
+	require.Equal(t, s.NodeIDs(0, 1, 2, 3), s.Mems("pod4c0"))
+	require.Equal(t, s.NodeIDs(3), s.Mems("pod5c0"))
+	require.Equal(t, s.NodeIDs(3), s.Mems("pod5c1"))
+	s.ResizeContainer("default", "pod5", "pod5c1", harness.Resources{CPUReq: 1000, CPULim: 1000})
+	require.Equal(t, s.CPUIDs(4, 5, 6, 7), s.CPUs("pod0c0"))
+	require.Equal(t, s.CPUIDs(4, 5, 6, 7), s.CPUs("pod1c0"))
+	require.Equal(t, s.CPUIDs(10, 11), s.CPUs("pod3c0"))
+	require.Equal(t, s.CPUIDs(10, 11), s.CPUs("pod4c0"))
+	require.Equal(t, s.CPUIDs(12, 13, 14), s.CPUs("pod5c0"))
+	require.Equal(t, s.CPUIDs(12, 13, 14), s.CPUs("pod5c1"))
+	require.Equal(t, s.NodeIDs(1), s.Mems("pod0c0"))
+	require.Equal(t, s.NodeIDs(1), s.Mems("pod1c0"))
+	require.Equal(t, s.NodeIDs(0, 1, 2, 3), s.Mems("pod3c0"))
+	require.Equal(t, s.NodeIDs(0, 1, 2, 3), s.Mems("pod4c0"))
+	require.Equal(t, s.NodeIDs(3), s.Mems("pod5c0"))
+	require.Equal(t, s.NodeIDs(3), s.Mems("pod5c1"))
+	s.CreateGuaranteed(harness.PodSpec{
+		Annotations: map[string]string{"balloon.balloons.resource-policy.nri.io": "upto4"},
+	})
+	s.CreateGuaranteed(harness.PodSpec{
+		CPU:         "2",
+		Annotations: map[string]string{"balloon.balloons.resource-policy.nri.io": "upto4"},
+	})
+	require.Len(t, s.CPUs("pod6c0"), 3)
+	require.Equal(t, s.CPUs("pod7c0"), s.CPUs("pod6c0"))
+	require.Len(t, s.CPUs("pod5c0"), 3)
+	require.Len(t, s.CPUs("pod3c0"), 2)
+	require.Len(t, s.CPUs("pod0c0"), 4)
+	harness.RequireDisjoint(t, s.CPUs("pod6c0"), s.CPUs("pod5c0"), s.CPUs("pod3c0"), s.CPUs("pod0c0"))
+	s.ResizeContainer("default", "pod6", "pod6c0", harness.Resources{CPUReq: 4000, CPULim: 4000})
+	require.Len(t, s.CPUs("pod6c0"), 4)
+	require.Len(t, s.CPUs("pod7c0"), 2)
+	require.Len(t, s.CPUs("pod5c0"), 3)
+	require.Equal(t, s.CPUs("pod5c1"), s.CPUs("pod5c0"))
+	require.Len(t, s.CPUs("pod3c0"), 2)
+	require.Equal(t, s.CPUs("pod4c0"), s.CPUs("pod3c0"))
+	require.Len(t, s.CPUs("pod0c0"), 4)
+	require.Equal(t, s.CPUs("pod1c0"), s.CPUs("pod0c0"))
+	harness.RequireDisjoint(t, s.CPUs("pod6c0"), s.CPUs("pod7c0"), s.CPUs("pod5c0"), s.CPUs("pod3c0"), s.CPUs("pod0c0"))
+	require.Subset(t, s.CPUIDs(2, 8, 9), s.CPUs("pod7c0"))
+	s.ResizeContainer("default", "pod4", "pod4c0", harness.Resources{CPUReq: 2000, CPULim: 2000})
+	require.Equal(t, s.CPUIDs(4, 5, 6, 7), s.CPUs("pod0c0"))
+	require.Equal(t, s.CPUIDs(4, 5, 6, 7), s.CPUs("pod1c0"))
+	require.Equal(t, s.CPUIDs(10, 11), s.CPUs("pod3c0"))
+	require.Equal(t, s.CPUIDs(10, 11), s.CPUs("pod4c0"))
+	require.Equal(t, s.CPUIDs(12, 13, 14), s.CPUs("pod5c0"))
+	require.Equal(t, s.CPUIDs(12, 13, 14), s.CPUs("pod5c1"))
+	require.Equal(t, s.CPUIDs(1, 2, 3, 15), s.CPUs("pod6c0"))
+	require.Equal(t, s.CPUIDs(8, 9), s.CPUs("pod7c0"))
+	require.Equal(t, s.NodeIDs(1), s.Mems("pod0c0"))
+	require.Equal(t, s.NodeIDs(1), s.Mems("pod1c0"))
+	require.Equal(t, s.NodeIDs(0, 1, 2, 3), s.Mems("pod3c0"))
+	require.Equal(t, s.NodeIDs(0, 1, 2, 3), s.Mems("pod4c0"))
+	require.Equal(t, s.NodeIDs(3), s.Mems("pod5c0"))
+	require.Equal(t, s.NodeIDs(3), s.Mems("pod5c1"))
+	require.Equal(t, s.NodeIDs(0, 3), s.Mems("pod6c0"))
+	require.Equal(t, s.NodeIDs(0, 2), s.Mems("pod7c0"))
+	s.Terminate()
+	s.ResizeContainer("default", "pod6", "pod6c0", harness.Resources{CPUReq: 1000, CPULim: 1000})
+	s.Launch(genN4c16, genN4c16BaseConfig, config)
+	s.SyncWithRuntimePods(
+		harness.NewPod("pod0",
+			harness.WithLabels(map[string]string{"app": "pod0"}),
+			harness.WithAnnotations(map[string]string{"balloon.balloons.resource-policy.nri.io": "fixed4"}),
+			harness.WithContainers(
+				harness.NewContainer("pod0c0", harness.WithRequests("1", "100M"), harness.WithLimits("1", "100M")),
+			),
+		),
+		harness.NewPod("pod1",
+			harness.WithLabels(map[string]string{"app": "pod1"}),
+			harness.WithAnnotations(map[string]string{"balloon.balloons.resource-policy.nri.io": "fixed4"}),
+			harness.WithContainers(
+				harness.NewContainer("pod1c0", harness.WithRequests("2", "100M"), harness.WithLimits("2", "100M")),
+			),
+		),
+		harness.NewPod("pod3",
+			harness.WithLabels(map[string]string{"app": "pod3"}),
+			harness.WithAnnotations(map[string]string{"balloon.balloons.resource-policy.nri.io": "dynamic"}),
+			harness.WithContainers(
+				harness.NewContainer("pod3c0", harness.WithRequests("1", "100M"), harness.WithLimits("1", "100M")),
+			),
+		),
+		harness.NewPod("pod4",
+			harness.WithLabels(map[string]string{"app": "pod4"}),
+			harness.WithAnnotations(map[string]string{"balloon.balloons.resource-policy.nri.io": "dynamic"}),
+			harness.WithContainers(
+				harness.NewContainer("pod4c0", harness.WithRequests("2", "100M"), harness.WithLimits("2", "100M")),
+			),
+		),
+		harness.NewPod("pod5",
+			harness.WithLabels(map[string]string{"app": "pod5"}),
+			harness.WithAnnotations(map[string]string{"balloon.balloons.resource-policy.nri.io": "single"}),
+			harness.WithContainers(
+				harness.NewContainer("pod5c0", harness.WithRequests("2", "100M"), harness.WithLimits("2", "100M")),
+				harness.NewContainer("pod5c1", harness.WithRequests("1", "100M"), harness.WithLimits("1", "100M")),
+			),
+		),
+		harness.NewPod("pod6",
+			harness.WithLabels(map[string]string{"app": "pod6"}),
+			harness.WithAnnotations(map[string]string{"balloon.balloons.resource-policy.nri.io": "upto4"}),
+			harness.WithContainers(
+				harness.NewContainer("pod6c0", harness.WithRequests("1", "100M"), harness.WithLimits("1", "100M")),
+			),
+		),
+		harness.NewPod("pod7",
+			harness.WithLabels(map[string]string{"app": "pod7"}),
+			harness.WithAnnotations(map[string]string{"balloon.balloons.resource-policy.nri.io": "upto4"}),
+			harness.WithContainers(
+				harness.NewContainer("pod7c0", harness.WithRequests("2", "100M"), harness.WithLimits("2", "100M")),
+			),
+		),
+		harness.NewPod("coredns-1",
+			harness.InNamespace("kube-system"),
+			harness.WithLabels(map[string]string{"k8s-app": "kube-dns"}),
+			harness.WithContainers(
+				harness.NewContainer("coredns", harness.WithRequests("100m", "70Mi"), harness.WithLimits("", "170Mi")),
+			),
+		),
+		harness.NewPod("coredns-2",
+			harness.InNamespace("kube-system"),
+			harness.WithLabels(map[string]string{"k8s-app": "kube-dns"}),
+			harness.WithContainers(
+				harness.NewContainer("coredns", harness.WithRequests("100m", "70Mi"), harness.WithLimits("", "170Mi")),
+			),
+		),
+		harness.NewPod("etcd-vm",
+			harness.InNamespace("kube-system"),
+			harness.WithLabels(map[string]string{
+				"component": "etcd",
+				"tier":      "control-plane",
+			}),
+			harness.WithContainers(
+				harness.NewContainer("etcd", harness.WithRequests("100m", "100Mi")),
+			),
+		),
+		harness.NewPod("kube-apiserver-vm",
+			harness.InNamespace("kube-system"),
+			harness.WithLabels(map[string]string{
+				"component": "kube-apiserver",
+				"tier":      "control-plane",
+			}),
+			harness.WithContainers(
+				harness.NewContainer("kube-apiserver", harness.WithRequests("250m", "")),
+			),
+		),
+		harness.NewPod("kube-controller-manager-vm",
+			harness.InNamespace("kube-system"),
+			harness.WithLabels(map[string]string{
+				"component": "kube-controller-manager",
+				"tier":      "control-plane",
+			}),
+			harness.WithContainers(
+				harness.NewContainer("kube-controller-manager", harness.WithRequests("200m", "")),
+			),
+		),
+		harness.NewPod("kube-proxy-1",
+			harness.InNamespace("kube-system"),
+			harness.WithLabels(map[string]string{"k8s-app": "kube-proxy"}),
+			harness.WithContainers(
+				harness.NewContainer("kube-proxy"),
+			),
+		),
+		harness.NewPod("kube-scheduler-vm",
+			harness.InNamespace("kube-system"),
+			harness.WithLabels(map[string]string{
+				"component": "kube-scheduler",
+				"tier":      "control-plane",
+			}),
+			harness.WithContainers(
+				harness.NewContainer("kube-scheduler", harness.WithRequests("100m", "")),
+			),
+		),
+		harness.NewPod("nri-resource-policy-balloons-1",
+			harness.InNamespace("kube-system"),
+			harness.WithLabels(map[string]string{
+				"app.kubernetes.io/instance":   "test",
+				"app.kubernetes.io/managed-by": "Helm",
+				"app.kubernetes.io/name":       "nri-resource-policy-balloons",
+				"helm.sh/chart":                "nri-resource-policy-balloons-v0.0.0",
+			}),
+			harness.WithAnnotations(map[string]string{
+				"prometheus.io/port":   "8891",
+				"prometheus.io/scrape": "true",
+			}),
+			harness.WithContainers(
+				harness.NewContainer("nri-resource-policy-balloons", harness.WithRequests("50m", "256Mi")),
+			),
+		),
+	)
+	require.Len(t, s.CPUs("pod6c0"), 3)
+	require.Equal(t, s.CPUs("pod7c0"), s.CPUs("pod6c0"))
+	require.Len(t, s.CPUs("pod5c0"), 3)
+	require.Equal(t, s.CPUs("pod5c1"), s.CPUs("pod5c0"))
+	require.Len(t, s.CPUs("pod3c0"), 3)
+	require.Equal(t, s.CPUs("pod4c0"), s.CPUs("pod3c0"))
+	require.Len(t, s.CPUs("pod0c0"), 4)
+	require.Equal(t, s.CPUs("pod1c0"), s.CPUs("pod0c0"))
+	harness.RequireDisjoint(t, s.CPUs("pod6c0"), s.CPUs("pod5c0"), s.CPUs("pod3c0"), s.CPUs("pod0c0"))
+	s.ResizeContainer("default", "pod5", "pod5c1", harness.Resources{CPUReq: 2000, CPULim: 2000})
+	require.Equal(t, s.CPUIDs(8, 9, 10, 11), s.CPUs("pod0c0"))
+	require.Equal(t, s.CPUIDs(8, 9, 10, 11), s.CPUs("pod1c0"))
+	require.Equal(t, s.CPUIDs(4, 6, 7), s.CPUs("pod3c0"))
+	require.Equal(t, s.CPUIDs(4, 6, 7), s.CPUs("pod4c0"))
+	require.Equal(t, s.CPUIDs(12, 13, 14), s.CPUs("pod5c0"))
+	require.Equal(t, s.CPUIDs(12, 13, 14), s.CPUs("pod5c1"))
+	require.Equal(t, s.CPUIDs(1, 2, 3), s.CPUs("pod6c0"))
+	require.Equal(t, s.CPUIDs(1, 2, 3), s.CPUs("pod7c0"))
+	require.Equal(t, s.NodeIDs(2), s.Mems("pod0c0"))
+	require.Equal(t, s.NodeIDs(2), s.Mems("pod1c0"))
+	require.Equal(t, s.NodeIDs(1), s.Mems("pod3c0"))
+	require.Equal(t, s.NodeIDs(1), s.Mems("pod4c0"))
+	require.Equal(t, s.NodeIDs(3), s.Mems("pod5c0"))
+	require.Equal(t, s.NodeIDs(3), s.Mems("pod5c1"))
+	require.Equal(t, s.NodeIDs(0), s.Mems("pod6c0"))
+	require.Equal(t, s.NodeIDs(0), s.Mems("pod7c0"))
+	s.Skip("changes the configuration of a running plugin")
+	s.ResumeWithRuntimePods(
+		harness.NewPod("pod0",
+			harness.WithLabels(map[string]string{"app": "pod0"}),
+			harness.WithAnnotations(map[string]string{"balloon.balloons.resource-policy.nri.io": "fixed4"}),
+			harness.WithContainers(
+				harness.NewContainer("pod0c0", harness.WithRequests("1", "100M"), harness.WithLimits("1", "100M")),
+			),
+		),
+		harness.NewPod("pod1",
+			harness.WithLabels(map[string]string{"app": "pod1"}),
+			harness.WithAnnotations(map[string]string{"balloon.balloons.resource-policy.nri.io": "fixed4"}),
+			harness.WithContainers(
+				harness.NewContainer("pod1c0", harness.WithRequests("2", "100M"), harness.WithLimits("2", "100M")),
+			),
+		),
+		harness.NewPod("pod3",
+			harness.WithLabels(map[string]string{"app": "pod3"}),
+			harness.WithAnnotations(map[string]string{"balloon.balloons.resource-policy.nri.io": "dynamic"}),
+			harness.WithContainers(
+				harness.NewContainer("pod3c0", harness.WithRequests("1", "100M"), harness.WithLimits("1", "100M")),
+			),
+		),
+		harness.NewPod("pod4",
+			harness.WithLabels(map[string]string{"app": "pod4"}),
+			harness.WithAnnotations(map[string]string{"balloon.balloons.resource-policy.nri.io": "dynamic"}),
+			harness.WithContainers(
+				harness.NewContainer("pod4c0", harness.WithRequests("2", "100M"), harness.WithLimits("2", "100M")),
+			),
+		),
+		harness.NewPod("pod5",
+			harness.WithLabels(map[string]string{"app": "pod5"}),
+			harness.WithAnnotations(map[string]string{"balloon.balloons.resource-policy.nri.io": "single"}),
+			harness.WithContainers(
+				harness.NewContainer("pod5c0", harness.WithRequests("2", "100M"), harness.WithLimits("2", "100M")),
+				harness.NewContainer("pod5c1", harness.WithRequests("2", "100M"), harness.WithLimits("2", "100M")),
+			),
+		),
+		harness.NewPod("pod6",
+			harness.WithLabels(map[string]string{"app": "pod6"}),
+			harness.WithAnnotations(map[string]string{"balloon.balloons.resource-policy.nri.io": "upto4"}),
+			harness.WithContainers(
+				harness.NewContainer("pod6c0", harness.WithRequests("1", "100M"), harness.WithLimits("1", "100M")),
+			),
+		),
+		harness.NewPod("pod7",
+			harness.WithLabels(map[string]string{"app": "pod7"}),
+			harness.WithAnnotations(map[string]string{"balloon.balloons.resource-policy.nri.io": "upto4"}),
+			harness.WithContainers(
+				harness.NewContainer("pod7c0", harness.WithRequests("2", "100M"), harness.WithLimits("2", "100M")),
+			),
+		),
+		harness.NewPod("coredns-1",
+			harness.InNamespace("kube-system"),
+			harness.WithLabels(map[string]string{"k8s-app": "kube-dns"}),
+			harness.WithContainers(
+				harness.NewContainer("coredns", harness.WithRequests("100m", "70Mi"), harness.WithLimits("", "170Mi")),
+			),
+		),
+		harness.NewPod("coredns-2",
+			harness.InNamespace("kube-system"),
+			harness.WithLabels(map[string]string{"k8s-app": "kube-dns"}),
+			harness.WithContainers(
+				harness.NewContainer("coredns", harness.WithRequests("100m", "70Mi"), harness.WithLimits("", "170Mi")),
+			),
+		),
+		harness.NewPod("etcd-vm",
+			harness.InNamespace("kube-system"),
+			harness.WithLabels(map[string]string{
+				"component": "etcd",
+				"tier":      "control-plane",
+			}),
+			harness.WithContainers(
+				harness.NewContainer("etcd", harness.WithRequests("100m", "100Mi")),
+			),
+		),
+		harness.NewPod("kube-apiserver-vm",
+			harness.InNamespace("kube-system"),
+			harness.WithLabels(map[string]string{
+				"component": "kube-apiserver",
+				"tier":      "control-plane",
+			}),
+			harness.WithContainers(
+				harness.NewContainer("kube-apiserver", harness.WithRequests("250m", "")),
+			),
+		),
+		harness.NewPod("kube-controller-manager-vm",
+			harness.InNamespace("kube-system"),
+			harness.WithLabels(map[string]string{
+				"component": "kube-controller-manager",
+				"tier":      "control-plane",
+			}),
+			harness.WithContainers(
+				harness.NewContainer("kube-controller-manager", harness.WithRequests("200m", "")),
+			),
+		),
+		harness.NewPod("kube-proxy-1",
+			harness.InNamespace("kube-system"),
+			harness.WithLabels(map[string]string{"k8s-app": "kube-proxy"}),
+			harness.WithContainers(
+				harness.NewContainer("kube-proxy"),
+			),
+		),
+		harness.NewPod("kube-scheduler-vm",
+			harness.InNamespace("kube-system"),
+			harness.WithLabels(map[string]string{
+				"component": "kube-scheduler",
+				"tier":      "control-plane",
+			}),
+			harness.WithContainers(
+				harness.NewContainer("kube-scheduler", harness.WithRequests("100m", "")),
+			),
+		),
+		harness.NewPod("nri-resource-policy-balloons-1",
+			harness.InNamespace("kube-system"),
+			harness.WithLabels(map[string]string{
+				"app.kubernetes.io/instance":   "test",
+				"app.kubernetes.io/managed-by": "Helm",
+				"app.kubernetes.io/name":       "nri-resource-policy-balloons",
+				"helm.sh/chart":                "nri-resource-policy-balloons-v0.0.0",
+			}),
+			harness.WithAnnotations(map[string]string{
+				"prometheus.io/port":   "8891",
+				"prometheus.io/scrape": "true",
+			}),
+			harness.WithContainers(
+				harness.NewContainer("nri-resource-policy-balloons", harness.WithRequests("50m", "256Mi")),
+			),
+		),
+	)
+	s.DeleteAllPodsIn("default")
+	s.Terminate()
+}
+
+// TestE2eishGenN4c16Test27InPlaceResizeBalloonTypes is n4c16/test27-in-place-resize-balloon-types.
+func TestE2eishGenN4c16Test27InPlaceResizeBalloonTypes(t *testing.T) {
+	const config = `
+config:
+  agent:
+    nodeResourceTopology: true
+  balloonTypes:
+  - name: sharer
+    shareIdleCPUsInSame: system
+  - maxCPUs: 2
+    minBalloons: 2
+    minCPUs: 2
+    name: precreated
+  - components:
+    - balloonType: node2
+    - balloonType: node3
+    name: both-nodes
+  - maxCPUs: 2
+    name: node2
+    preferCloseToDevices:
+    - /sys/devices/system/node/node2
+  - maxCPUs: 2
+    name: node3
+    preferCloseToDevices:
+    - /sys/devices/system/node/node3
+  - name: dynamic
+  instrumentation:
+    httpEndpoint: :8891
+    prometheusExport: true
+  log:
+    debug:
+    - policy
+  pinMemory: true
+  reservedResources:
+    cpu: 1000m
+`
+
+	s := harness.NewScript(t, e2eishPlugin)
+	s.Launch(genN4c16, genN4c16BaseConfig, config)
+	s.SyncWithRuntimePods(genN4c16Pods...)
+	s.CreateGuaranteed(harness.PodSpec{
+		Annotations: map[string]string{"balloon.balloons.resource-policy.nri.io": "sharer"},
+	})
+	require.Len(t, s.CPUs("pod0c0"), 11)
+	s.ResizeContainer("default", "pod0", "pod0c0", harness.Resources{CPUReq: 3000, CPULim: 3000})
+	require.Equal(t, s.CPUIDs(3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), s.CPUs("pod0c0"))
+	require.Equal(t, s.NodeIDs(0, 1, 2, 3), s.Mems("pod0c0"))
+	s.ResizeContainer("default", "pod0", "pod0c0", harness.Resources{CPUReq: 1000, CPULim: 1000})
+	require.Equal(t, s.CPUIDs(3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), s.CPUs("pod0c0"))
+	require.Equal(t, s.NodeIDs(0, 1, 2, 3), s.Mems("pod0c0"))
+	require.Equal(t, s.CPUIDs(3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), s.CPUs("pod0c0"))
+	require.Equal(t, s.NodeIDs(0, 1, 2, 3), s.Mems("pod0c0"))
+	s.CreateGuaranteed(harness.PodSpec{
+		CPU:         "2",
+		Annotations: map[string]string{"balloon.balloons.resource-policy.nri.io": "both-nodes"},
+	})
+	require.Len(t, s.CPUs("pod1c0"), 2)
+	require.Len(t, s.CPUs("pod0c0"), 9)
+	harness.RequireDisjoint(t, s.CPUs("pod1c0"), s.CPUs("pod0c0"))
+	require.Equal(t, s.NodeIDs(2, 3), s.Nodes("pod1c0"))
+	s.ResizeContainer("default", "pod1", "pod1c0", harness.Resources{CPUReq: 3000, CPULim: 3000})
+	require.Len(t, s.CPUs("pod1c0"), 4)
+	require.Len(t, s.CPUs("pod0c0"), 7)
+	harness.RequireDisjoint(t, s.CPUs("pod1c0"), s.CPUs("pod0c0"))
+	require.Len(t, s.Cores("pod1c0"), 2)
+	require.Equal(t, s.NodeIDs(2, 3), s.Nodes("pod1c0"))
+	require.Equal(t, s.CPUs("pod0c0"), harness.Difference(s.CPUIDs(3, 6, 7, 8, 9, 11, 13, 14, 15), s.CPUs("pod1c0")))
+	s.ResizeContainer("default", "pod1", "pod1c0", harness.Resources{CPUReq: 5000, CPULim: 5000})
+	require.Equal(t, s.CPUIDs(3, 6, 7, 8, 9, 14, 15), s.CPUs("pod0c0"))
+	require.Equal(t, s.CPUIDs(10, 11, 12, 13), s.CPUs("pod1c0"))
+	require.Equal(t, s.NodeIDs(0, 1, 2, 3), s.Mems("pod0c0"))
+	require.Equal(t, s.NodeIDs(2, 3), s.Mems("pod1c0"))
+	s.ResizeContainer("default", "pod1", "pod1c0", harness.Resources{CPUReq: 1000, CPULim: 1000})
+	require.Len(t, s.CPUs("pod1c0"), 2)
+	require.Len(t, s.CPUs("pod0c0"), 9)
+	harness.RequireDisjoint(t, s.CPUs("pod1c0"), s.CPUs("pod0c0"))
+	require.Equal(t, s.NodeIDs(2, 3), s.Nodes("pod1c0"))
+	s.CreateGuaranteed(harness.PodSpec{
+		Annotations: map[string]string{"balloon.balloons.resource-policy.nri.io": "precreated"},
+	})
+	require.Len(t, s.CPUs("pod2c0"), 2)
+	s.ResizeContainer("default", "pod2", "pod2c0", harness.Resources{CPUReq: 3000, CPULim: 3000})
+	require.Equal(t, s.CPUIDs(3, 6, 7, 8, 9, 11, 13, 14, 15), s.CPUs("pod0c0"))
+	require.Equal(t, s.CPUIDs(10, 12), s.CPUs("pod1c0"))
+	require.Equal(t, s.CPUIDs(0, 1), s.CPUs("pod2c0"))
+	require.Equal(t, s.NodeIDs(0, 1, 2, 3), s.Mems("pod0c0"))
+	require.Equal(t, s.NodeIDs(2, 3), s.Mems("pod1c0"))
+	require.Equal(t, s.NodeIDs(0), s.Mems("pod2c0"))
+	s.ResizeContainer("default", "pod2", "pod2c0", harness.Resources{CPUReq: 1000, CPULim: 1000})
+	s.CreateGuaranteed(harness.PodSpec{Namespace: "kube-system", CPU: "500m"})
+	s.ResizeContainer("kube-system", "pod3", "pod3c0", harness.Resources{CPUReq: 1500, CPULim: 1500})
+	require.Len(t, s.CPUs("pod3c0"), 3)
+	require.Subset(t, s.CPUs("pod3c0"), s.CPUIDs(2, 3))
+	s.ResizeContainer("kube-system", "pod3", "pod3c0", harness.Resources{CPUReq: 500, CPULim: 500})
+	require.Len(t, s.CPUs("pod3c0"), 2)
+	s.DeletePods("kube-system", "pod3")
+	s.CreateGuaranteed(harness.PodSpec{
+		Annotations: map[string]string{"cpu.preserve.resource-policy.nri.io/pod": "true"},
+	})
+	require.Len(t, s.CPUs("pod4c0"), 16)
+	s.ResizeContainer("default", "pod4", "pod4c0", harness.Resources{CPUReq: 2000, CPULim: 2000})
+	require.Equal(t, s.CPUIDs(3, 6, 7, 8, 9, 11, 13, 14, 15), s.CPUs("pod0c0"))
+	require.Equal(t, s.CPUIDs(10, 12), s.CPUs("pod1c0"))
+	require.Equal(t, s.CPUIDs(0, 1), s.CPUs("pod2c0"))
+	require.Equal(t, s.CPUIDs(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), s.CPUs("pod4c0"))
+	require.Equal(t, s.NodeIDs(0, 1, 2, 3), s.Mems("pod0c0"))
+	require.Equal(t, s.NodeIDs(2, 3), s.Mems("pod1c0"))
+	require.Equal(t, s.NodeIDs(0), s.Mems("pod2c0"))
+	require.Equal(t, s.NodeIDs(0, 1, 2, 3), s.Mems("pod4c0"))
+	s.DeletePods("default", "pod4")
+	s.Skip("resizes requests and limits separately, and restarts a container")
+	s.ResumeWithRuntimePods(
+		harness.NewPod("pod0",
+			harness.WithLabels(map[string]string{"app": "pod0"}),
+			harness.WithAnnotations(map[string]string{"balloon.balloons.resource-policy.nri.io": "sharer"}),
+			harness.WithContainers(
+				harness.NewContainer("pod0c0", harness.WithRequests("1", "100M"), harness.WithLimits("1", "100M")),
+			),
+		),
+		harness.NewPod("pod1",
+			harness.WithLabels(map[string]string{"app": "pod1"}),
+			harness.WithAnnotations(map[string]string{"balloon.balloons.resource-policy.nri.io": "both-nodes"}),
+			harness.WithContainers(
+				harness.NewContainer("pod1c0", harness.WithRequests("1", "100M"), harness.WithLimits("1", "100M")),
+			),
+		),
+		harness.NewPod("pod2",
+			harness.WithLabels(map[string]string{"app": "pod2"}),
+			harness.WithAnnotations(map[string]string{"balloon.balloons.resource-policy.nri.io": "precreated"}),
+			harness.WithContainers(
+				harness.NewContainer("pod2c0", harness.WithRequests("1", "100M"), harness.WithLimits("1", "100M")),
+			),
+		),
+		harness.NewPod("coredns-1",
+			harness.InNamespace("kube-system"),
+			harness.WithLabels(map[string]string{"k8s-app": "kube-dns"}),
+			harness.WithContainers(
+				harness.NewContainer("coredns", harness.WithRequests("100m", "70Mi"), harness.WithLimits("", "170Mi")),
+			),
+		),
+		harness.NewPod("coredns-2",
+			harness.InNamespace("kube-system"),
+			harness.WithLabels(map[string]string{"k8s-app": "kube-dns"}),
+			harness.WithContainers(
+				harness.NewContainer("coredns", harness.WithRequests("100m", "70Mi"), harness.WithLimits("", "170Mi")),
+			),
+		),
+		harness.NewPod("etcd-vm",
+			harness.InNamespace("kube-system"),
+			harness.WithLabels(map[string]string{
+				"component": "etcd",
+				"tier":      "control-plane",
+			}),
+			harness.WithContainers(
+				harness.NewContainer("etcd", harness.WithRequests("100m", "100Mi")),
+			),
+		),
+		harness.NewPod("kube-apiserver-vm",
+			harness.InNamespace("kube-system"),
+			harness.WithLabels(map[string]string{
+				"component": "kube-apiserver",
+				"tier":      "control-plane",
+			}),
+			harness.WithContainers(
+				harness.NewContainer("kube-apiserver", harness.WithRequests("250m", "")),
+			),
+		),
+		harness.NewPod("kube-controller-manager-vm",
+			harness.InNamespace("kube-system"),
+			harness.WithLabels(map[string]string{
+				"component": "kube-controller-manager",
+				"tier":      "control-plane",
+			}),
+			harness.WithContainers(
+				harness.NewContainer("kube-controller-manager", harness.WithRequests("200m", "")),
+			),
+		),
+		harness.NewPod("kube-proxy-1",
+			harness.InNamespace("kube-system"),
+			harness.WithLabels(map[string]string{"k8s-app": "kube-proxy"}),
+			harness.WithContainers(
+				harness.NewContainer("kube-proxy"),
+			),
+		),
+		harness.NewPod("kube-scheduler-vm",
+			harness.InNamespace("kube-system"),
+			harness.WithLabels(map[string]string{
+				"component": "kube-scheduler",
+				"tier":      "control-plane",
+			}),
+			harness.WithContainers(
+				harness.NewContainer("kube-scheduler", harness.WithRequests("100m", "")),
+			),
+		),
+		harness.NewPod("nri-resource-policy-balloons-1",
+			harness.InNamespace("kube-system"),
+			harness.WithLabels(map[string]string{
+				"app.kubernetes.io/instance":   "test",
+				"app.kubernetes.io/managed-by": "Helm",
+				"app.kubernetes.io/name":       "nri-resource-policy-balloons",
+				"helm.sh/chart":                "nri-resource-policy-balloons-v0.0.0",
+			}),
+			harness.WithAnnotations(map[string]string{
+				"prometheus.io/port":   "8891",
+				"prometheus.io/scrape": "true",
+			}),
+			harness.WithContainers(
+				harness.NewContainer("nri-resource-policy-balloons", harness.WithRequests("50m", "256Mi")),
+			),
+		),
+	)
+	s.DeleteAllPodsIn("default")
+	s.Terminate()
+}
