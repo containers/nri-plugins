@@ -20,8 +20,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/containers/nri-plugins/pkg/resmgr/cache"
 	policy "github.com/containers/nri-plugins/pkg/resmgr/policy"
+	harness "github.com/containers/nri-plugins/pkg/testutils/e2eish"
 )
 
 func TestChangesBalloons(t *testing.T) {
@@ -245,4 +248,37 @@ func TestNoDRAClaims(t *testing.T) {
 	if _, err := p.Claims(); !errors.Is(err, policy.ErrNoDRAClaims) {
 		t.Errorf("Claims() returned %v, expected %v", err, policy.ErrNoDRAClaims)
 	}
+}
+
+// TestCompositeResizeFailureChangesNothing checks that a composite balloon
+// whose second component gets no CPUs leaves everything as it was: its first
+// component, the free CPUs, their CPU class, and the idle CPUs which another
+// balloon shares.
+func TestCompositeResizeFailureChangesNothing(t *testing.T) {
+	s := harness.NewScript(t, e2eishPlugin)
+	s.Launch(testTopology, testBaseConfig, cpuClasses, `
+config:
+  balloonTypes:
+  - name: filler
+  - name: sharer
+    shareIdleCPUsInSame: system
+  - name: part
+    cpuClass: fast
+  - name: both
+    components:
+    - balloonType: part
+    - balloonType: part
+`)
+	for _, balloonType := range []string{"both", "filler", "sharer"} {
+		s.CreateGuaranteed(harness.PodSpec{CPU: "1", Annotations: map[string]string{balloonKey: balloonType}})
+	}
+	h := s.Harness()
+	p := h.Policy.(*balloons)
+	both, filler := p.balloonByContainer(h.Ctrs["pod0c0"]), p.balloonByContainer(h.Ctrs["pod1c0"])
+
+	// The last free CPU is enough for the first component only.
+	require.NoError(t, p.resizeBalloon(filler, (filler.Cpus.Size()+p.freeCpus.Size()-1)*1000))
+	before := dumpState(p)
+	require.Error(t, p.resizeBalloon(both, 4000))
+	require.Equal(t, before, dumpState(p))
 }

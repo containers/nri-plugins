@@ -2508,19 +2508,16 @@ func (p *balloons) closestMems(cpus cpuset.CPUSet) idset.IDSet {
 	return idset.NewIDSet(p.memAllocator.CPUSetAffinity(cpus).Slice()...)
 }
 
-// resizeCompositeBalloon changes the CPUs allocated for all sub-components
+// resizeCompositeBalloon changes the CPUs allocated for all sub-components.
+// If a component cannot be resized, the composite balloon and everything
+// else is as it was.
 func (p *balloons) resizeCompositeBalloon(bln *Balloon, newMilliCpus int) error {
-	origFreeCpus := p.freeCpus.Clone()
-	origCompBlnsCpus := []cpuset.CPUSet{}
+	restore := p.saveState()
 	newMilliCpusPerComponent := newMilliCpus / len(bln.components)
 	blnCpus := cpuset.New()
 	for _, compBln := range bln.components {
-		origCompBlnsCpus = append(origCompBlnsCpus, compBln.Cpus.Clone())
 		if err := p.resizeBalloon(compBln, newMilliCpusPerComponent); err != nil {
-			p.freeCpus = origFreeCpus
-			for i, origCompBlnCpus := range origCompBlnsCpus {
-				bln.components[i].Cpus = origCompBlnCpus
-			}
+			restore()
 			return balloonsError("resize composite balloon %s: %w", bln.PrettyName(), err)
 		}
 		blnCpus = blnCpus.Union(compBln.Cpus)

@@ -82,7 +82,9 @@ func (p *balloons) saveState() (restore func()) {
 
 		// The CPUs whose class is not the saved one get their class back.
 		// This assumes that the CPU class handler has each CPU in the
-		// class that cpusByClass reported.
+		// class that cpusByClass reported. Every function that changes
+		// the CPUs of a balloon or the free CPUs keeps this true, even
+		// when it fails.
 		if p.cpuClasses == nil {
 			return
 		}
