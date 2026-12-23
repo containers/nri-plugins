@@ -594,12 +594,57 @@ func (c *container) SetResourceUpdates(r *nri.LinuxResources) bool {
 	}
 
 	c.ResourceUpdates = &updated
-	return !same
+
+	// The update is not real if it has the requirements of the container.
+	// It is not real either if it has the values which the kubelet gives for
+	// these requirements, because the requirements can be exact, and then the
+	// ones estimated from the values can differ from them. The cached CPU
+	// shares can be those of a policy, so calculate the kubelet's shares.
+	cached := c.Ctr.GetLinux().GetResources()
+	kubeletValues := resourceValuesOf(cached)
+	kubeletValues.cpuShares = int64(MilliCPUToShares(orig.Requests.Cpu().MilliValue()))
+	if same || resourceValuesOf(r) == kubeletValues {
+		// The runtime applies the values, so the cache takes them. It keeps
+		// only its CPU shares, because a policy can have set them.
+		r.Cpu.Shares = nri.UInt64(cached.GetCpu().GetShares())
+		c.setResourceValues(r)
+		return false
+	}
+	return true
+}
+
+// resourceValues are the values of resources that an update of the resources
+// of a container changes.
+type resourceValues struct {
+	cpuShares, cpuQuota, cpuPeriod, memoryLimit, memorySwap int64
+}
+
+func resourceValuesOf(r *nri.LinuxResources) resourceValues {
+	cpu, mem := r.GetCpu(), r.GetMemory()
+	return resourceValues{
+		cpuShares:   int64(cpu.GetShares().GetValue()),
+		cpuQuota:    cpu.GetQuota().GetValue(),
+		cpuPeriod:   int64(cpu.GetPeriod().GetValue()),
+		memoryLimit: mem.GetLimit().GetValue(),
+		memorySwap:  mem.GetSwap().GetValue(),
+	}
+}
+
+// setResourceValues sets the cached values of the container to those of r.
+func (c *container) setResourceValues(r *nri.LinuxResources) {
+	c.ensureLinuxResourcesCPU()
+	c.ensureLinuxResourcesMemory()
+	cpu, mem := c.Ctr.Linux.Resources.Cpu, c.Ctr.Linux.Resources.Memory
+	cpu.Shares, cpu.Quota, cpu.Period = nri.UInt64(r.Cpu.Shares), nri.Int64(r.Cpu.Quota), nri.UInt64(r.Cpu.Period)
+	mem.Limit, mem.Swap = nri.Int64(r.Memory.Limit), nri.Int64(r.Memory.Swap)
 }
 
 func mergeNRIResources(u *nri.LinuxResources, orig *nri.LinuxResources) *nri.LinuxResources {
 	log.Debugf("merging resource update %+v with fallback/orig %+v", u, orig)
 
+	if orig == nil {
+		orig = &nri.LinuxResources{}
+	}
 	if u.Cpu == nil {
 		u.Cpu = &nri.LinuxCPU{}
 	}
