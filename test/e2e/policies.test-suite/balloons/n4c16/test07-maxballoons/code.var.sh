@@ -2,7 +2,18 @@ cleanup-test
 
 relaunch-policy balloons "${TEST_DIR}/balloons-maxballoons.cfg"
 
-# pod0: allocate 1500/2000 mCPUs of the singleton balloon
+# pod0: try to fit in the empty singleton balloon, which can have only 2 CPUs
+CPUREQ="3" CPULIM="3"
+( POD_ANNOTATION="balloon.balloons.resource-policy.nri.io: singleton" CONTCOUNT=1 wait_t=5s create balloons-busybox ) && {
+    error "creating pod0 succeeded but was expected to fail with balloon allocation error"
+}
+vm-command "kubectl describe pod pod0"
+if ! grep -q 'no suitable balloon instance available' <<< "$COMMAND_OUTPUT"; then
+    error "could not find 'no suitable balloon instance available' in pod0 description"
+fi
+delete-pods pod0
+
+# pod0 again: allocate 1500/2000 mCPUs of the singleton balloon
 CPUREQ="1500m" CPULIM="1500m"
 POD_ANNOTATION="balloon.balloons.resource-policy.nri.io: singleton" CONTCOUNT=1 create balloons-busybox
 report allowed
