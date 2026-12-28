@@ -1334,12 +1334,17 @@ func (p *balloons) freeBalloon(bln *Balloon) {
 
 func (p *balloons) fillableBalloonInstances(blnDef *BalloonDef, fm FillMethod, c cache.Container) ([]*Balloon, error) {
 	reqMilliCpus := p.containerRequestedMilliCpus(c.GetID())
+	// fits returns true if the balloon can have enough CPUs for its
+	// containers and the new one. Even a best-effort container needs a CPU.
+	fits := func(bln *Balloon) bool {
+		return bln.MaxAvailMilliCpus(p.freeCpus) >= max(1, p.requestedMilliCpus(bln)+reqMilliCpus)
+	}
 	switch fm {
 	case FillNewBalloon, FillNewBalloonMust:
 		// Choosing an existing balloon without containers is
 		// preferred over instantiating a new balloon.
 		for _, bln := range p.balloonsByDef(blnDef) {
-			if len(bln.PodIDs) == 0 {
+			if len(bln.PodIDs) == 0 && fits(bln) {
 				return []*Balloon{bln}, nil
 			}
 		}
@@ -1373,7 +1378,7 @@ func (p *balloons) fillableBalloonInstances(blnDef *BalloonDef, fm FillMethod, c
 		undoFuncs = append(undoFuncs, func() {
 			p.freeCpus = p.freeCpus.Union(newBln.Cpus)
 		})
-		if newBln.MaxAvailMilliCpus(p.freeCpus) < max(1, reqMilliCpus) {
+		if !fits(newBln) {
 			// New balloon cannot be inflated to fit new
 			// container. Release its CPUs if already
 			// allocated (MinCPUs > 0), and never add it
@@ -1419,18 +1424,18 @@ func (p *balloons) fillableBalloonInstances(blnDef *BalloonDef, fm FillMethod, c
 			func(bln *Balloon) bool {
 				return bln.Groups[group] > 0 &&
 					bln.Def == blnDef &&
-					p.maxFreeMilliCpus(bln) >= reqMilliCpus
+					fits(bln)
 			}), nil
 	case FillSameNamespace:
 		return balloonsByFunc(p.balloonsByNamespace(c.GetNamespace()),
 			func(bln *Balloon) bool {
-				return bln.Def == blnDef && p.maxFreeMilliCpus(bln) >= reqMilliCpus
+				return bln.Def == blnDef && fits(bln)
 			}), nil
 	case FillSamePod:
 		if pod, ok := c.GetPod(); ok {
 			return balloonsByFunc(p.balloonsByPod(pod),
 				func(bln *Balloon) bool {
-					return bln.Def == blnDef && p.maxFreeMilliCpus(bln) >= reqMilliCpus
+					return bln.Def == blnDef && fits(bln)
 				}), nil
 		} else {
 			return nil, balloonsError("fill method %s failed: cannot find pod for container %s", fm, c.PrettyName())
@@ -1445,16 +1450,15 @@ func (p *balloons) fillableBalloonInstances(blnDef *BalloonDef, fm FillMethod, c
 	switch fm {
 	case FillBalanced:
 		// Are there balloons where the container would fit
-		// without inflating the balloon?
+		// without inflating the balloon? An empty balloon can be
+		// without CPUs, so make sure that it can get one.
 		return balloonsByFunc(balloons, func(bln *Balloon) bool {
-			return p.freeMilliCpus(bln) >= reqMilliCpus
+			return p.freeMilliCpus(bln) >= reqMilliCpus && fits(bln)
 		}), nil
 	case FillBalancedInflate:
 		// Are there balloons where the container would fit
 		// after inflating the balloon?
-		return balloonsByFunc(balloons, func(bln *Balloon) bool {
-			return p.maxFreeMilliCpus(bln) >= reqMilliCpus
-		}), nil
+		return balloonsByFunc(balloons, fits), nil
 	default:
 		break
 	}

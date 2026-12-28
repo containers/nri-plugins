@@ -513,3 +513,46 @@ config:
 	require.Len(t, s.CPUs("pod0c0"), 2)
 	require.Equal(t, s.CPUs("pod0c0"), s.CPUs("pod2c0"))
 }
+
+// TestNoOversubscribedEmptyBalloon verifies that a container does not go to an
+// empty balloon if it needs more CPUs than maxCPUs allows.
+func TestNoOversubscribedEmptyBalloon(t *testing.T) {
+	s, _ := launchOn16Cpus(t, `
+config:
+  balloonTypes:
+  - name: upto2
+    minBalloons: 1
+    maxCPUs: 2
+`)
+	inUpto2 := map[string]string{balloonKey: "upto2"}
+	s.CreateGuaranteed(harness.PodSpec{CPU: "3", Annotations: inUpto2})
+	require.NotContains(t, s.Harness().Running(), "pod0c0")
+	s.CreateGuaranteed(harness.PodSpec{CPU: "2", Annotations: inUpto2})
+	require.Len(t, s.CPUs("pod1c0"), 2)
+}
+
+// TestNoCPUForEmptyBalloon verifies that a container goes to a balloon with
+// other containers if no CPU is free for an empty balloon.
+func TestNoCPUForEmptyBalloon(t *testing.T) {
+	for _, preferNewBalloons := range []bool{false, true} {
+		t.Run(fmt.Sprintf("preferNewBalloons=%v", preferNewBalloons), func(t *testing.T) {
+			s, p := launchOn16Cpus(t, fmt.Sprintf(`
+config:
+  balloonTypes:
+  - name: two
+    minBalloons: 2
+    preferNewBalloons: %v
+  - name: other
+`, preferNewBalloons))
+			inTwo := map[string]string{balloonKey: "two"}
+			s.CreateGuaranteed(harness.PodSpec{CPU: "3500m", Annotations: inTwo})
+			s.CreateGuaranteed(harness.PodSpec{CPU: "11", Annotations: map[string]string{balloonKey: "other"}})
+			require.Zero(t, p.freeCpus.Size())
+			s.CreateGuaranteed(harness.PodSpec{CPU: "500m", Annotations: inTwo})
+			s.CreateBestEffort(harness.PodSpec{Annotations: inTwo})
+			require.Len(t, s.CPUs("pod0c0"), 4)
+			require.Equal(t, s.CPUs("pod0c0"), s.CPUs("pod2c0"))
+			require.Equal(t, s.CPUs("pod0c0"), s.CPUs("pod3c0"))
+		})
+	}
+}
