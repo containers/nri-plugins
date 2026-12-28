@@ -214,6 +214,25 @@ func (bln *Balloon) maxCpuCount(availCpuCount int) int {
 	return compCount * compMaxCpuCount
 }
 
+// resizedCpuCount returns the number of CPUs that the balloon has after it is
+// resized to cpuCount CPUs.
+func (bln *Balloon) resizedCpuCount(cpuCount int) int {
+	compCount := len(bln.components)
+	if compCount == 0 {
+		if bln.Def.MaxCpus > NoLimit {
+			cpuCount = min(cpuCount, bln.Def.MaxCpus)
+		}
+		return max(cpuCount, bln.Def.MinCpus)
+	}
+	// Every component gets an equal share, rounded up.
+	compCpuCount := (cpuCount + compCount - 1) / compCount
+	sum := 0
+	for _, comp := range bln.components {
+		sum += comp.resizedCpuCount(compCpuCount)
+	}
+	return sum
+}
+
 // New creates a new uninitialized balloons policy instance.
 func New() policy.Backend {
 	return &balloons{}
@@ -375,7 +394,7 @@ func (p *balloons) ReleaseResources(c cache.Container) error {
 		} else {
 			// Make sure that the balloon will have at
 			// least 1 CPU to run remaining containers.
-			if err := p.resizeBalloon(bln, max(1, p.requestedMilliCpus(bln))); err != nil {
+			if err := p.deflateBalloon(bln, max(1, p.requestedMilliCpus(bln))); err != nil {
 				return balloonsError("resizing balloon %s failed: %w", bln.PrettyName(), err)
 			}
 		}
@@ -2541,13 +2560,7 @@ func (p *balloons) resizeBalloon(bln *Balloon, newMilliCpus int) error {
 		return p.resizeCompositeBalloon(bln, newMilliCpus)
 	}
 	oldCpuCount := bln.Cpus.Size()
-	newCpuCount := (newMilliCpus + 999) / 1000
-	if bln.Def.MaxCpus > NoLimit && newCpuCount > bln.Def.MaxCpus {
-		newCpuCount = bln.Def.MaxCpus
-	}
-	if bln.Def.MinCpus > 0 && newCpuCount < bln.Def.MinCpus {
-		newCpuCount = bln.Def.MinCpus
-	}
+	newCpuCount := bln.resizedCpuCount((newMilliCpus + 999) / 1000)
 	log.Debugf("resize %s to fit %d mCPU", bln, newMilliCpus)
 	log.Debugf("- change size from %d to %d full cpus", oldCpuCount, newCpuCount)
 	log.Debugf("- free cpus: %q", p.freeCpus)
@@ -2601,6 +2614,18 @@ func (p *balloons) resizeBalloon(bln *Balloon, newMilliCpus int) error {
 	log.Debugf("- resize successful: %s, freecpus: %s", bln, p.freeCpus)
 	p.updatePinning(bln)
 	return nil
+}
+
+// deflateBalloon resizes a balloon to newMilliCpus if the balloon then has
+// fewer CPUs than now. Otherwise it does nothing.
+func (p *balloons) deflateBalloon(bln *Balloon, newMilliCpus int) error {
+	// Components with different MinCpus can have unequal numbers of CPUs. An
+	// equal share for all of them can then take more CPUs than they have now,
+	// even if fewer CPUs are requested.
+	if bln.resizedCpuCount((newMilliCpus+999)/1000) >= bln.Cpus.Size() {
+		return nil
+	}
+	return p.resizeBalloon(bln, newMilliCpus)
 }
 
 func (p *balloons) updatePinning(blns ...*Balloon) {

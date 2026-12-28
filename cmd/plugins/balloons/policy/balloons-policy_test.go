@@ -325,6 +325,8 @@ config:
   - name: pair-max5
     maxCPUs: 5
     components: [{balloonType: any}, {balloonType: any}]
+  - name: pair-one-min3
+    components: [{balloonType: any}, {balloonType: min3}]
   - name: triple-one-max1
     components: [{balloonType: any}, {balloonType: any}, {balloonType: max1}]
 `
@@ -449,7 +451,7 @@ func TestMaxAvailMilliCpus(t *testing.T) {
 // some with three, for several sizes and numbers of free CPUs.
 func TestResizeToMaxAvailMilliCpus(t *testing.T) {
 	_, p := launchOn16Cpus(t, sizeTestTypes)
-	types := []string{"any", "max1", "max2", "min3", "min1max2", "pair", "pair-max4", "triple-one-max1"}
+	types := []string{"any", "max1", "max2", "min3", "min1max2", "pair", "pair-max4", "pair-one-min3", "triple-one-max1"}
 	balloonTypes := [][]string{}
 	for _, a := range types {
 		balloonTypes = append(balloonTypes, []string{a})
@@ -555,4 +557,53 @@ config:
 			require.Equal(t, s.CPUs("pod0c0"), s.CPUs("pod3c0"))
 		})
 	}
+}
+
+// TestDeflateNeverInflates verifies that a balloon which needs fewer CPUs than
+// it has never grows, and that it keeps enough CPUs.
+func TestDeflateNeverInflates(t *testing.T) {
+	_, p := launchOn16Cpus(t, sizeTestTypes)
+	types := []string{"any", "max2", "min1", "min3", "pair", "pair-max4", "pair-one-min3", "triple-one-max1"}
+	for _, a := range types {
+		for _, b := range types {
+			for free := range 9 {
+				bln := newSizeTestBalloon(t, p, []string{a, b}, 0, free)
+				if maxAvail := bln.MaxAvailMilliCpus(p.freeCpus); maxAvail > bln.AvailMilliCpus() {
+					require.NoError(t, p.resizeBalloon(bln, maxAvail))
+				}
+				for want := bln.AvailMilliCpus(); want >= 0; want -= 500 {
+					before := bln.AvailMilliCpus()
+					msg := fmt.Sprintf("%s+%s from %d to %d mCPU", a, b, before, want)
+					require.NoError(t, p.deflateBalloon(bln, want), msg)
+					require.GreaterOrEqual(t, bln.AvailMilliCpus(), want, msg)
+					require.LessOrEqual(t, bln.AvailMilliCpus(), before, msg)
+				}
+			}
+		}
+	}
+}
+
+// TestNoInflateWhenContainerLeaves verifies that a composite balloon does not
+// grow when one of its containers is deleted, although one component has no
+// CPUs.
+func TestNoInflateWhenContainerLeaves(t *testing.T) {
+	s, _ := launchOn16Cpus(t, `
+config:
+  balloonTypes:
+  - name: part
+  - name: part3
+    minCPUs: 3
+  - name: uneven
+    maxCPUs: 3
+    components:
+    - balloonType: part
+    - balloonType: part3
+`)
+	inUneven := map[string]string{balloonKey: "uneven"}
+	s.CreateGuaranteed(harness.PodSpec{CPU: "1", Annotations: inUneven})
+	s.CreateGuaranteed(harness.PodSpec{CPU: "1", Annotations: inUneven})
+	before := s.CPUs("pod1c0")
+	require.Len(t, before, 3)
+	s.DeletePods("default", "pod0")
+	require.Equal(t, before, s.CPUs("pod1c0"))
 }
