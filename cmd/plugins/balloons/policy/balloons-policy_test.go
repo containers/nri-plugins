@@ -20,8 +20,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/containers/nri-plugins/pkg/resmgr/cache"
 	policy "github.com/containers/nri-plugins/pkg/resmgr/policy"
+	harness "github.com/containers/nri-plugins/pkg/testutils/e2eish"
 )
 
 func TestChangesBalloons(t *testing.T) {
@@ -245,4 +248,41 @@ func TestNoDRAClaims(t *testing.T) {
 	if _, err := p.Claims(); !errors.Is(err, policy.ErrNoDRAClaims) {
 		t.Errorf("Claims() returned %v, expected %v", err, policy.ErrNoDRAClaims)
 	}
+}
+
+// launchOn16Cpus launches the policy on a machine of 4 NUMA nodes with 4 CPUs
+// each, of which the reserved balloon has one. The configurations are merged in
+// order.
+func launchOn16Cpus(t *testing.T, configs ...string) (*harness.Script, *balloons) {
+	s := harness.NewScript(t, e2eishPlugin)
+	base := `
+config:
+  pinCPU: true
+  pinMemory: true
+  reservedResources:
+    cpu: "1"
+`
+	s.Launch(harness.Topology{{Mem: "2G", Cores: 2, Nodes: 2, Packages: 2}}, append([]string{base}, configs...)...)
+	return s, s.Harness().Policy.(*balloons)
+}
+
+// TestCompositeBalloonFitsRequests verifies that a composite balloon has
+// enough CPUs for its containers when their CPU requests do not divide evenly
+// between the components.
+func TestCompositeBalloonFitsRequests(t *testing.T) {
+	s, _ := launchOn16Cpus(t, `
+config:
+  balloonTypes:
+  - name: part
+  - name: pair
+    preferNewBalloons: true
+    components:
+    - balloonType: part
+    - balloonType: part
+`)
+	inPair := map[string]string{balloonKey: "pair"}
+	s.CreateBurstable(harness.PodSpec{CPUReq: "2001m", CPULim: "0", Annotations: inPair})
+	require.Len(t, s.CPUs("pod0c0"), 4)
+	s.CreateBestEffort(harness.PodSpec{Annotations: inPair})
+	require.Len(t, s.CPUs("pod1c0"), 2)
 }

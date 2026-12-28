@@ -2496,7 +2496,9 @@ func (p *balloons) closestMems(cpus cpuset.CPUSet) idset.IDSet {
 func (p *balloons) resizeCompositeBalloon(bln *Balloon, newMilliCpus int) error {
 	origFreeCpus := p.freeCpus.Clone()
 	origCompBlnsCpus := []cpuset.CPUSet{}
-	newMilliCpusPerComponent := newMilliCpus / len(bln.components)
+	// Round the equal share of every component up. Otherwise the
+	// components together could have fewer CPUs than requested.
+	newMilliCpusPerComponent := (newMilliCpus + len(bln.components) - 1) / len(bln.components)
 	blnCpus := cpuset.New()
 	for _, compBln := range bln.components {
 		origCompBlnsCpus = append(origCompBlnsCpus, compBln.Cpus.Clone())
