@@ -103,6 +103,24 @@ report allowed
 verify 'len(cpus["pod6c0"]) == 2' \
        'nodes["pod6c0"] == {"node2", "node3"}'
 
+# Two containers share the 3 CPUs of an uneven-pkg0-nodes balloon. All of the
+# CPUs come from node0, because only that component has minCPUs.
+CPUREQ="1" MEMREQ="100M" CPULIM="" MEMLIM=""
+POD_ANNOTATION="balloon.balloons.resource-policy.nri.io: uneven-pkg0-nodes" CONTCOUNT=1 create balloons-busybox
+report allowed
+verify 'len(cpus["pod7c0"]) == 3' \
+       'nodes["pod7c0"] == {"node0"}'
+
+POD_ANNOTATION="balloon.balloons.resource-policy.nri.io: uneven-pkg0-nodes" CONTCOUNT=1 create balloons-busybox
+report allowed
+verify 'cpus["pod8c0"] == cpus["pod7c0"]'
+
+# When one of them leaves, the balloon must not grow over its maxCPUs.
+delete-pods pod7
+report allowed
+verify 'len(cpus["pod8c0"]) == 3' \
+       'nodes["pod8c0"] == {"node0"}'
+
 cleanup
 reset counters
 
