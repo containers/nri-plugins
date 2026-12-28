@@ -1394,6 +1394,15 @@ config:
     - balloonType: node3
     name: balance-pkg1-nodes
     preferNewBalloons: true
+  - minCPUs: 3
+    name: node0-min3
+    preferCloseToDevices:
+    - /sys/devices/system/node/node0
+  - components:
+    - balloonType: node0-min3
+    - balloonType: node1
+    maxCPUs: 3
+    name: uneven-pkg0-nodes
   - componentCreation: balance-balloons
     components:
     - balloonType: node2
@@ -1499,6 +1508,22 @@ config:
 	})
 	require.Len(t, s.CPUs("pod6c0"), 2)
 	require.Equal(t, s.NodeIDs(2, 3), s.Nodes("pod6c0"))
+	s.CreateBurstable(harness.PodSpec{
+		CPULim:      "0",
+		MemLim:      "0",
+		Annotations: map[string]string{"balloon.balloons.resource-policy.nri.io": "uneven-pkg0-nodes"},
+	})
+	require.Len(t, s.CPUs("pod7c0"), 3)
+	require.Equal(t, s.NodeIDs(0), s.Nodes("pod7c0"))
+	s.CreateBurstable(harness.PodSpec{
+		CPULim:      "0",
+		MemLim:      "0",
+		Annotations: map[string]string{"balloon.balloons.resource-policy.nri.io": "uneven-pkg0-nodes"},
+	})
+	require.Equal(t, s.CPUs("pod8c0"), s.CPUs("pod7c0"))
+	s.DeletePods("default", "pod7")
+	require.Len(t, s.CPUs("pod8c0"), 3)
+	require.Equal(t, s.NodeIDs(0), s.Nodes("pod8c0"))
 	s.DeleteAllPodsIn("default")
 	s.CreateBurstable(harness.PodSpec{
 		Name:        "pod0",
