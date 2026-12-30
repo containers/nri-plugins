@@ -17,6 +17,7 @@ package cache
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -34,6 +35,7 @@ import (
 	"github.com/containers/nri-plugins/pkg/utils"
 
 	nri "github.com/containerd/nri/pkg/api"
+	"google.golang.org/protobuf/proto"
 	v1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/yaml"
 )
@@ -572,9 +574,6 @@ func (c *container) SetResourceUpdates(r *nri.LinuxResources) bool {
 
 	same := true
 	orig := c.Requirements
-	if c.ResourceUpdates != nil {
-		orig = *c.ResourceUpdates
-	}
 
 	for res, qty := range updated.Requests {
 		old, ok := orig.Requests[res]
@@ -591,13 +590,102 @@ func (c *container) SetResourceUpdates(r *nri.LinuxResources) bool {
 		}
 	}
 
+	// The update is not real if it has the requirements of the container.
+	// It is not real either if it has the values which the kubelet gives for
+	// these requirements, because the requirements can be exact, and then the
+	// ones estimated from the values can differ from them. The cached CPU
+	// shares can be those of a policy, so calculate the kubelet's shares.
+	cached := c.Ctr.GetLinux().GetResources()
+	kubeletValues := resourceValuesOf(cached)
+	kubeletValues.cpuShares = int64(MilliCPUToShares(orig.Requests.Cpu().MilliValue()))
+	if same || resourceValuesOf(r) == kubeletValues {
+		// The runtime applies the values, so the cache takes them. It keeps
+		// only its CPU shares, because a policy can have set them.
+		r.Cpu.Shares = nri.UInt64(cached.GetCpu().GetShares())
+		c.setResourceValues(r)
+		c.ResourceUpdates = nil
+		return false
+	}
+
+	// A real update stays pending until the policy accepts it. The cached
+	// values follow it already, so that a later update is merged with them,
+	// and an identical one repeats them.
 	c.ResourceUpdates = &updated
-	return !same
+	c.setResourceValues(r)
+	return true
+}
+
+func (c *container) CommitResourceUpdates() {
+	if c.ResourceUpdates != nil {
+		c.Requirements = *c.ResourceUpdates
+		c.ResourceUpdates = nil
+	}
+}
+
+// resourceValues are the values of resources that an update of the resources
+// of a container changes.
+type resourceValues struct {
+	cpuShares, cpuQuota, cpuPeriod, memoryLimit, memorySwap int64
+}
+
+func resourceValuesOf(r *nri.LinuxResources) resourceValues {
+	cpu, mem := r.GetCpu(), r.GetMemory()
+	return resourceValues{
+		cpuShares:   int64(cpu.GetShares().GetValue()),
+		cpuQuota:    cpu.GetQuota().GetValue(),
+		cpuPeriod:   int64(cpu.GetPeriod().GetValue()),
+		memoryLimit: mem.GetLimit().GetValue(),
+		memorySwap:  mem.GetSwap().GetValue(),
+	}
+}
+
+// setResourceValues sets the cached values of the container to those of r.
+func (c *container) setResourceValues(r *nri.LinuxResources) {
+	c.ensureLinuxResourcesCPU()
+	c.ensureLinuxResourcesMemory()
+	cpu, mem := c.Ctr.Linux.Resources.Cpu, c.Ctr.Linux.Resources.Memory
+	cpu.Shares, cpu.Quota, cpu.Period = nri.UInt64(r.Cpu.Shares), nri.Int64(r.Cpu.Quota), nri.UInt64(r.Cpu.Period)
+	mem.Limit, mem.Swap = nri.Int64(r.Memory.Limit), nri.Int64(r.Memory.Swap)
+}
+
+// refreshResources takes the CPU and memory values which the runtime has for
+// the container, and the requirements estimated from them, if the values
+// differ from the cached ones. The runtime can apply a resize while the plugin
+// is not running, so the cached values can be old. A value which the runtime
+// does not report is left as it is.
+func (c *container) refreshResources(r *nri.LinuxResources) {
+	cached := c.Ctr.GetLinux().GetResources()
+	r = mergeNRIResources(&nri.LinuxResources{Cpu: r.GetCpu(), Memory: r.GetMemory()}, cached)
+	before, now := resourceValuesOf(cached), resourceValuesOf(r)
+
+	// The kubelet changes the CPU shares of a guaranteed container together
+	// with its CPU quota. So if only the shares differ, a policy set them after
+	// the cache was saved, and they do not tell the CPU request. In other
+	// containers they do, because a policy gives these the shares of their
+	// request.
+	unchanged := before
+	if c.GetQOSClass() == v1.PodQOSGuaranteed && before.cpuQuota > 0 {
+		unchanged.cpuShares = now.cpuShares
+	}
+	if now == unchanged {
+		return
+	}
+
+	if c.SetResourceUpdates(r) {
+		c.CommitResourceUpdates()
+	}
+	if after := resourceValuesOf(c.Ctr.GetLinux().GetResources()); after != before {
+		log.Infof("%s: the runtime changed the resources while the plugin was not running: %+v -> %+v",
+			c.PrettyName(), before, after)
+	}
 }
 
 func mergeNRIResources(u *nri.LinuxResources, orig *nri.LinuxResources) *nri.LinuxResources {
 	log.Debugf("merging resource update %+v with fallback/orig %+v", u, orig)
 
+	if orig == nil {
+		orig = &nri.LinuxResources{}
+	}
 	if u.Cpu == nil {
 		u.Cpu = &nri.LinuxCPU{}
 	}
@@ -674,6 +762,67 @@ func (c *container) StrictTopologyHints() bool {
 	}
 
 	return strict
+}
+
+func (c *container) SaveResources() func() {
+	// The request is any, because its type depends on the state of the
+	// container.
+	cloneRequest := func(r any) any {
+		if msg, ok := r.(proto.Message); ok {
+			return proto.Clone(msg)
+		}
+		return nil
+	}
+	resources := proto.Clone(c.Ctr.GetLinux().GetResources()).(*nri.LinuxResources)
+	requirements := c.Requirements
+	updates := c.ResourceUpdates
+	request := cloneRequest(c.request)
+	pending := maps.Clone(c.pending)
+
+	return func() {
+		// Restore copies the saved values, so that the saved ones stay as
+		// they were and restore can be called again.
+		if c.Ctr.Linux != nil {
+			c.Ctr.Linux.Resources = proto.Clone(resources).(*nri.LinuxResources)
+		}
+		c.Requirements = requirements
+		c.ResourceUpdates = updates
+		c.request = cloneRequest(request)
+		c.pending = maps.Clone(pending)
+		if len(pending) > 0 {
+			c.cache.markPending(c)
+		} else {
+			c.cache.clearPending(c)
+		}
+	}
+}
+
+// SaveResourcesOfOthers saves the resources of all containers but c. The
+// function that it returns restores each container whose CPU shares, cpuset
+// and memory nodes are still the saved ones. A policy that refuses an update
+// of c can set another container to the values that it already has, which
+// leaves a needless update pending for it. A container with other values has
+// really moved, so the runtime needs its update.
+func SaveResourcesOfOthers(cch Cache, c Container) (restoreUnchanged func()) {
+	type saved struct {
+		c          Container
+		cpus, mems string
+		shares     int64
+		restore    func()
+	}
+	var all []saved
+	for _, o := range cch.GetContainers() {
+		if o.GetID() != c.GetID() {
+			all = append(all, saved{o, o.GetCpusetCpus(), o.GetCpusetMems(), o.GetCPUShares(), o.SaveResources()})
+		}
+	}
+	return func() {
+		for _, s := range all {
+			if s.c.GetCpusetCpus() == s.cpus && s.c.GetCpusetMems() == s.mems && s.c.GetCPUShares() == s.shares {
+				s.restore()
+			}
+		}
+	}
 }
 
 func (c *container) getPendingRequest() any {

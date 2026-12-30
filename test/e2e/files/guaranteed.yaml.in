@@ -52,5 +52,10 @@ spec:
       limits:
         cpu: ${CPU}
         memory: '${MEM}'
+    $( [ -n "$CPU_RESIZE_POLICY" ] && echo "
+    resizePolicy:
+    - resourceName: cpu
+      restartPolicy: $CPU_RESIZE_POLICY
+    ")
   "; done )
   terminationGracePeriodSeconds: 1
