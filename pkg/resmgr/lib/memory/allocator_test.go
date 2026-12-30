@@ -1413,6 +1413,68 @@ func TestEnsureNormalMemory(t *testing.T) {
 	}
 }
 
+func TestAllocatorClone(t *testing.T) {
+	setup := &testSetup{
+		description: "4 DRAM NUMA nodes, 4 bytes per node",
+		types:       []Type{TypeDRAM, TypeDRAM, TypeDRAM, TypeDRAM},
+		capacities:  []int64{4, 4, 4, 4},
+		movability:  []bool{normal, normal, normal, normal},
+		closeCPUs:   [][]int{{0, 1}, {2, 3}, {4, 5}, {6, 7}},
+		distances: [][]int{
+			{10, 21, 11, 21},
+			{21, 10, 21, 11},
+			{11, 21, 10, 21},
+			{21, 11, 21, 10},
+		},
+	}
+	a, err := NewAllocator(WithNodes(setup.nodes(t)))
+	require.NoError(t, err)
+
+	allocate := func(a *Allocator, id string, limit int64, node ID) {
+		t.Helper()
+		_, _, err := a.Allocate(Container(id, id, "burstable", limit, NewNodeMask(node)))
+		require.NoError(t, err, "allocate "+id)
+	}
+	// "b" overcommits node 0 and gets the bigger zone of nodes 0 and 2.
+	allocate(a, "a", 3, 0)
+	allocate(a, "b", 3, 0)
+	allocate(a, "c", 3, 1)
+
+	// state returns what a caller can see of the allocations.
+	state := func(a *Allocator) string {
+		s := ""
+		for _, id := range []string{"a", "b", "c", "d", "e"} {
+			zone, ok := a.AssignedZone(id)
+			s += fmt.Sprintf("%s: %s %v\n", id, zone, ok)
+		}
+		for _, zone := range a.SortZones(nil, func(z1, z2 NodeMask) int { return int(z1) - int(z2) }) {
+			s += fmt.Sprintf("zone %s: %d users, %d used\n", zone, a.ZoneNumUsers(zone), a.ZoneUsage(zone))
+		}
+		return s
+	}
+	original := state(a)
+	clone := a.Clone()
+	require.Equal(t, original, state(clone))
+
+	// The clone changes without changing the original.
+	require.NoError(t, clone.Release("b"))
+	allocate(clone, "d", 2, 2)
+	require.NotEqual(t, original, state(clone))
+	require.Equal(t, original, state(a))
+
+	// The original changes without changing the clone.
+	cloneState := state(clone)
+	require.NoError(t, a.Release("c"))
+	allocate(a, "d", 4, 3)
+	require.Equal(t, cloneState, state(clone))
+
+	// The same allocation has the same result in both.
+	a, clone = a.Clone(), a.Clone()
+	allocate(a, "e", 3, 0)
+	allocate(clone, "e", 3, 0)
+	require.Equal(t, state(a), state(clone))
+}
+
 // ==================================================================================
 
 type testSetup struct {

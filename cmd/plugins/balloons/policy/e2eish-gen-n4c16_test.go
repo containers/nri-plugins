@@ -645,6 +645,8 @@ config:
     maxCPUs: 1
     name: dynamictwo
     preferNewBalloons: true
+  - maxCPUs: 10
+    name: upto10
   instrumentation:
     httpEndpoint: :8891
   log:
@@ -724,6 +726,21 @@ config:
 		Annotations: map[string]string{"balloon.balloons.resource-policy.nri.io": "dynamictwo"},
 	})
 	s.DeletePods("default", "pod5")
+	s.CreateBurstable(harness.PodSpec{
+		Name:        "pod5",
+		CPUReq:      "9",
+		CPULim:      "9",
+		Annotations: map[string]string{"balloon.balloons.resource-policy.nri.io": "upto10"},
+	})
+	require.Len(t, s.CPUs("pod5c0"), 9)
+	s.CreateBurstable(harness.PodSpec{
+		Name:        "pod6",
+		CPUReq:      "2",
+		Annotations: map[string]string{"balloon.balloons.resource-policy.nri.io": "upto10"},
+	})
+	require.Len(t, s.CPUs("pod5c0"), 9)
+	require.Len(t, s.CPUs("pod6c0"), 2)
+	harness.RequireDisjoint(t, s.CPUs("pod5c0"), s.CPUs("pod6c0"))
 	s.DeleteAllPodsIn("default")
 	s.Terminate()
 	s.LaunchFails(genN4c16, genN4c16BaseConfig, config2)
@@ -1377,6 +1394,15 @@ config:
     - balloonType: node3
     name: balance-pkg1-nodes
     preferNewBalloons: true
+  - minCPUs: 3
+    name: node0-min3
+    preferCloseToDevices:
+    - /sys/devices/system/node/node0
+  - components:
+    - balloonType: node0-min3
+    - balloonType: node1
+    maxCPUs: 3
+    name: uneven-pkg0-nodes
   - componentCreation: balance-balloons
     components:
     - balloonType: node2
@@ -1476,6 +1502,28 @@ config:
 	require.Len(t, harness.Intersection(s.CPUs("pod5c0"), s.CPUIDs(4, 5, 6, 7)), 3)
 	require.Len(t, harness.Intersection(s.CPUs("pod5c0"), s.CPUIDs(8, 9, 10, 11)), 3)
 	require.Len(t, harness.Intersection(s.CPUs("pod5c0"), s.CPUIDs(12, 13, 14, 15)), 3)
+	s.DeleteAllPodsIn("default")
+	s.CreateBestEffort(harness.PodSpec{
+		Annotations: map[string]string{"balloon.balloons.resource-policy.nri.io": "balance-pkg1-nodes"},
+	})
+	require.Len(t, s.CPUs("pod6c0"), 2)
+	require.Equal(t, s.NodeIDs(2, 3), s.Nodes("pod6c0"))
+	s.CreateBurstable(harness.PodSpec{
+		CPULim:      "0",
+		MemLim:      "0",
+		Annotations: map[string]string{"balloon.balloons.resource-policy.nri.io": "uneven-pkg0-nodes"},
+	})
+	require.Len(t, s.CPUs("pod7c0"), 3)
+	require.Equal(t, s.NodeIDs(0), s.Nodes("pod7c0"))
+	s.CreateBurstable(harness.PodSpec{
+		CPULim:      "0",
+		MemLim:      "0",
+		Annotations: map[string]string{"balloon.balloons.resource-policy.nri.io": "uneven-pkg0-nodes"},
+	})
+	require.Equal(t, s.CPUs("pod8c0"), s.CPUs("pod7c0"))
+	s.DeletePods("default", "pod7")
+	require.Len(t, s.CPUs("pod8c0"), 3)
+	require.Equal(t, s.NodeIDs(0), s.Nodes("pod8c0"))
 	s.DeleteAllPodsIn("default")
 	s.CreateBurstable(harness.PodSpec{
 		Name:        "pod0",
