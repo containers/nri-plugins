@@ -95,6 +95,14 @@ verify 'len(cpus["pod5c0"]) == 12' \
        'len(set.intersection(cpus["pod5c0"], {"cpu08", "cpu09", "cpu10", "cpu11"})) == 3' \
        'len(set.intersection(cpus["pod5c0"], {"cpu12", "cpu13", "cpu14", "cpu15"})) == 3'
 
+delete-pods --all
+
+# A best-effort container gets a CPU from every component.
+ANN0="balloon.balloons.resource-policy.nri.io: balance-pkg1-nodes" CONTCOUNT=1 create besteffort
+report allowed
+verify 'len(cpus["pod6c0"]) == 2' \
+       'nodes["pod6c0"] == {"node2", "node3"}'
+
 cleanup
 reset counters
 
