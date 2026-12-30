@@ -653,6 +653,9 @@ balloonTypes:
   - /sys/class/net/eth0
 ```
 
+The policy splits CPU requests equally between the components. See
+[Balloon Size Control](#balloon-size-control) for details.
+
 #### Balloon Size Control
 
 **`minCPUs`** (integer, default: 0)
@@ -692,6 +695,29 @@ balloonTypes:
   minCPUs: 2
   maxCPUs: 0
 ```
+
+**Composite balloons:**
+
+The policy splits the CPU requests of the containers in a composite
+balloon equally between the balloon components. It rounds every share up
+to full CPUs. For example, if a balloon has two components and its
+containers request 5 CPUs in total, each component gets 3 CPUs.
+
+Each component also follows the `minCPUs` and `maxCPUs` of its own
+balloon type. The policy inflates a composite balloon only as long as
+all components can have an equal number of CPUs. Therefore the limits of
+one component affect the whole balloon:
+
+- If one of two components has `maxCPUs: 4`, the balloon can have at most
+  8 CPUs, even if the other component has no limit.
+- If one of two components has `minCPUs: 6` and the other has no limit,
+  a new balloon has 6 CPUs. The policy can inflate it only if at least 6
+  more CPUs are free, because the other component must be able to have 6
+  CPUs, too.
+
+If a composite balloon should be able to use as many free CPUs as
+possible, give all its components the same `minCPUs` and `maxCPUs`, or
+leave these options undefined.
 
 #### CPU Allocation Priority
 

@@ -2,7 +2,18 @@ cleanup-test
 
 relaunch-policy balloons "${TEST_DIR}/balloons-maxballoons.cfg"
 
-# pod0: allocate 1500/2000 mCPUs of the singleton balloon
+# pod0: try to fit in the empty singleton balloon, which can have only 2 CPUs
+CPUREQ="3" CPULIM="3"
+( POD_ANNOTATION="balloon.balloons.resource-policy.nri.io: singleton" CONTCOUNT=1 wait_t=5s create balloons-busybox ) && {
+    error "creating pod0 succeeded but was expected to fail with balloon allocation error"
+}
+vm-command "kubectl describe pod pod0"
+if ! grep -q 'no suitable balloon instance available' <<< "$COMMAND_OUTPUT"; then
+    error "could not find 'no suitable balloon instance available' in pod0 description"
+fi
+delete-pods pod0
+
+# pod0 again: allocate 1500/2000 mCPUs of the singleton balloon
 CPUREQ="1500m" CPULIM="1500m"
 POD_ANNOTATION="balloon.balloons.resource-policy.nri.io: singleton" CONTCOUNT=1 create balloons-busybox
 report allowed
@@ -54,6 +65,21 @@ if ! grep -q 'no suitable balloon instance available' <<< "$COMMAND_OUTPUT"; the
     error "could not find 'no suitable balloon instance available' in pod5 description"
 fi
 delete-pods pod5
+
+# pod5 again: take 9 CPUs, and leave 2 CPUs of the node free
+CPUREQ="9" CPULIM="9"
+POD_ANNOTATION="balloon.balloons.resource-policy.nri.io: upto10" CONTCOUNT=1 create balloons-busybox
+report allowed
+verify 'len(cpus["pod5c0"]) == 9'
+
+# pod6: the balloon of pod5 has room for only one more CPU because of
+# maxCPUs, although the node has two free CPUs. So pod6 gets a new balloon.
+CPUREQ="2" CPULIM="2"
+POD_ANNOTATION="balloon.balloons.resource-policy.nri.io: upto10" CONTCOUNT=1 create balloons-busybox
+report allowed
+verify 'len(cpus["pod5c0"]) == 9' \
+       'len(cpus["pod6c0"]) == 2' \
+       'disjoint_sets(cpus["pod5c0"], cpus["pod6c0"])'
 
 cleanup-test
 
