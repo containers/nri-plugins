@@ -268,21 +268,33 @@ type Container interface {
 	fmt.Stringer
 
 	// GetResourceRequirements returns the resource requirements for this container.
-	// The requirements are calculated from the containers cgroup parameters.
+	// The requirements are calculated from the containers cgroup parameters. A
+	// pending resource update changes them only once it is committed.
 	GetResourceRequirements() v1.ResourceRequirements
 
 	// GetPodResources gets container-specific resources acquired from podresourceapi.
 	GetPodResources() *podresapi.ContainerResources
 
-	// SetResourceUpdates sets updated resources for a container. Returns true if the
-	// resources were really updated.
+	// SetResourceUpdates takes the values that the kubelet gives the container in
+	// an update. If they change the resource requirements, the update stays
+	// pending, and the function returns true. The policy must then set its own
+	// values again, except for the cpuset. If the requirements stay the same, the
+	// container keeps the values of the policy.
 	SetResourceUpdates(*nri.LinuxResources) bool
-	// GetResourceUpdates() returns any updated resource requirements for this container.
-	// The updates are calculated from the cgroups parameters in the resource update.
+	// GetResourceUpdates returns the resource requirements of the pending
+	// update, and false if there is none. They are calculated from the cgroup
+	// parameters of the update.
 	GetResourceUpdates() (v1.ResourceRequirements, bool)
-	// SaveResources saves the resources of the container, its pending
-	// resource update and the changes which are pending for the runtime. It
-	// returns a function which gives them back to the container.
+	// CommitResourceUpdates makes the requirements of the pending update the
+	// resource requirements of the container.
+	CommitResourceUpdates()
+	// RepeatPolicyResources makes exactly the CPU and memory values that the
+	// policy has set pending for the runtime. The runtime gives a container the
+	// values of the kubelet unless the reply to the update has other ones.
+	RepeatPolicyResources()
+	// SaveResources saves the resources of the container, its requirements,
+	// its pending resource update and the changes which are pending for the
+	// runtime. It returns a function which gives them back to the container.
 	SaveResources() (restore func())
 
 	// InsertMount inserts a mount into the container.
@@ -404,8 +416,14 @@ type container struct {
 
 	Requirements    v1.ResourceRequirements
 	PodResources    *podresapi.ContainerResources
-	ResourceUpdates *v1.ResourceRequirements
+	ResourceUpdates *v1.ResourceRequirements `json:"-"` // pending while the policy decides, never saved
 	request         any
+
+	// The CPU and memory values that the kubelet gave the container, and those
+	// that the policy set. The resources in Ctr have the value of the policy if
+	// there is one, and else the value of the kubelet.
+	KubeletResources *nri.LinuxResources
+	PolicyResources  *nri.LinuxResources
 
 	Resources       *nri.LinuxResources
 	LinuxScheduler  *nri.LinuxScheduler
@@ -506,10 +524,14 @@ type Cache interface {
 	BlockSave()
 	// Remove a previous BlockSave.
 	UnblockSave() error
+	// Remove a previous BlockSave without saving the cache.
+	DropSaveBlock()
 
 	// RefreshPods purges/inserts stale/new pods/containers using a pod sandbox list response.
 	RefreshPods([]*nri.PodSandbox, <-chan *podresapi.PodResourcesList) ([]Pod, []Pod, []Container)
-	// RefreshContainers purges/inserts stale/new containers using a container list response.
+	// RefreshContainers purges/inserts stale/new containers using a container list
+	// response, and refreshes the resources of the cached containers whose
+	// resources the runtime changed.
 	RefreshContainers([]*nri.Container) ([]Container, []Container)
 
 	// Get the container (data) directory for a container.
@@ -797,7 +819,9 @@ func (cch *cache) RefreshPods(pods []*nri.PodSandbox, resCh <-chan *podresapi.Po
 	return add, del, containers
 }
 
-// RefreshContainers purges/inserts stale/new containers using a container list response.
+// RefreshContainers purges/inserts stale/new containers using a container list
+// response, and refreshes the resources of the cached containers whose
+// resources the runtime changed.
 func (cch *cache) RefreshContainers(containers []*nri.Container) ([]Container, []Container) {
 	valid := make(map[string]struct{})
 
@@ -806,7 +830,9 @@ func (cch *cache) RefreshContainers(containers []*nri.Container) ([]Container, [
 
 	for _, c := range containers {
 		valid[c.Id] = struct{}{}
-		if _, ok := cch.Containers[c.Id]; !ok {
+		if cached, ok := cch.Containers[c.Id]; ok {
+			cached.refreshResources(c.GetLinux().GetResources())
+		} else {
 			log.Debugf("inserting discovered container %s...", c.Id)
 			inserted, err := cch.InsertContainer(c)
 			if err != nil {
@@ -1284,6 +1310,10 @@ func (cch *cache) UnblockSave() error {
 		cch.saveBlock = 0
 	}
 	return nil
+}
+
+func (cch *cache) DropSaveBlock() {
+	cch.saveBlock = max(cch.saveBlock-1, 0)
 }
 
 // Save the state of the cache.

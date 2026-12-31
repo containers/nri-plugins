@@ -649,38 +649,35 @@ func (p *nriPlugin) UpdateContainer(ctx context.Context, pod *api.PodSandbox, co
 		return nil, nil
 	}
 
+	// The update is pending until the policy accepts it. A refused update
+	// leaves the container as it was, because the runtime then applies
+	// nothing.
+	restore := c.SaveResources()
 	if realUpdates := c.SetResourceUpdates(res); !realUpdates {
 		nri.Warnf("UpdateContainer with identical resources, short-circuiting it...")
-		if v := c.GetCPUShares(); v != 0 {
-			c.SetCPUShares(v)
-		}
-		if v := c.GetCPUQuota(); v != 0 {
-			c.SetCPUQuota(v)
-		}
-		if v := c.GetCPUPeriod(); v != 0 {
-			c.SetCPUPeriod(v)
-		}
-		if v := c.GetCpusetCpus(); v != "" {
-			c.SetCpusetCpus(v)
-		}
-		if v := c.GetCpusetMems(); v != "" {
-			c.SetCpusetMems(v)
-		}
-		if v := c.GetMemoryLimit(); v != 0 {
-			c.SetMemoryLimit(v)
-		}
-		if v := c.GetMemorySwap(); v != 0 {
-			c.SetMemorySwap(v)
-		}
 	} else {
 		old := c.GetResourceRequirements()
 		upd, _ := c.GetResourceUpdates()
-		nri.Warnf("UpdateContainer with real resource changes: %s -> %s",
-			old.String(), upd.String())
-		if err := m.policy.UpdateResources(c); err != nil {
+		// A policy can save the cache while it decides. The file must
+		// not get the update before the policy accepts it.
+		m.cache.BlockSave()
+		restoreUnchanged := cache.SaveResourcesOfOthers(m.cache, c)
+		err := m.policy.UpdateResources(c)
+		m.cache.DropSaveBlock()
+		if err != nil {
+			restore()
+			restoreUnchanged()
 			return nil, fmt.Errorf("failed to update resources: %w", err)
 		}
+		nri.Warnf("UpdateContainer with real resource changes: %s -> %s",
+			old.String(), upd.String())
+		c.CommitResourceUpdates()
+		m.updateNodeResources()
 	}
+
+	// The runtime gives the container the values of the kubelet, except for
+	// those that the reply has.
+	c.RepeatPolicyResources()
 
 	return p.getPendingUpdates(nil), nil
 }
@@ -814,6 +811,9 @@ func (p *nriPlugin) pushOnce() (changed bool, retErr error) {
 func (p *nriPlugin) startPush() []*api.ContainerUpdate {
 	// The copies are sent without the lock held, while the originals may change.
 	updates := p.peekPendingUpdates(nil)
+	if len(updates) > 0 {
+		p.saveCache()
+	}
 	if p.inFlight == nil {
 		p.inFlight = make(map[string]struct{})
 	}
@@ -925,12 +925,23 @@ func (p *nriPlugin) getPendingAdjustment(container *api.Container) *api.Containe
 // request, and clears them from their containers as it does so. Nothing tells us
 // whether the runtime applied the updates it was handed this way, so there is no
 // later point to clear them at, and keeping them would repeat them in every
-// response from here on.
+// response from here on. It also saves the cache.
 func (p *nriPlugin) getPendingUpdates(skip *api.Container) []*api.ContainerUpdate {
 	updates := p.peekPendingUpdates(skip)
 	p.clearPendingUpdates(updates, nil)
+	p.saveCache()
 
 	return updates
+}
+
+// saveCache saves the cache before the runtime gets values that the policy has
+// set. The runtime keeps them while the plugin is not running, so the file must
+// have them, too. Otherwise the plugin would take them for values of the kubelet
+// at its next start.
+func (p *nriPlugin) saveCache() {
+	if err := p.resmgr.cache.Save(); err != nil {
+		nri.Warnf("failed to save cache: %v", err)
+	}
 }
 
 func (p *nriPlugin) setDefaultClasses(c cache.Container, request any) {

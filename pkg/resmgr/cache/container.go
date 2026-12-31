@@ -117,6 +117,8 @@ func (cch *cache) createContainer(nriCtr *nri.Container, opts ...InsertContainer
 		Tags:         make(map[string]string),
 		ctime:        time.Now(),
 		PodResources: pod.GetPodResources().GetContainer(nriCtr.GetName()),
+
+		KubeletResources: copyCPUAndMemory(nriCtr.GetLinux().GetResources()),
 	}
 
 	if c.PodResources == nil {
@@ -567,16 +569,15 @@ func (c *container) GetPodResources() *podresapi.ContainerResources {
 }
 
 func (c *container) SetResourceUpdates(r *nri.LinuxResources) bool {
-	r = mergeNRIResources(r, c.Ctr.GetLinux().GetResources())
+	// The values of a policy do not tell what the container requires, so only
+	// the values of the kubelet are compared and merged.
+	r = mergeNRIResources(r, c.KubeletResources)
 	qosClass := c.GetQOSClass()
 	oomAdj := c.Ctr.GetLinux().GetOomScoreAdj().GetValue()
 	updated := estimateResourceRequirements(r, qosClass, oomAdj)
 
 	same := true
 	orig := c.Requirements
-	if c.ResourceUpdates != nil {
-		orig = *c.ResourceUpdates
-	}
 
 	for res, qty := range updated.Requests {
 		old, ok := orig.Requests[res]
@@ -593,13 +594,147 @@ func (c *container) SetResourceUpdates(r *nri.LinuxResources) bool {
 		}
 	}
 
-	c.ResourceUpdates = &updated
-	return !same
+	// The update is not real if it has the requirements of the container.
+	// It is not real either if it repeats the values of the kubelet, because
+	// the requirements can be exact, and then the ones estimated from the
+	// values can differ from them.
+	realUpdate := !same && resourceValuesOf(r) != resourceValuesOf(c.KubeletResources)
+
+	c.KubeletResources = copyCPUAndMemory(r)
+	c.ResourceUpdates = nil
+	if realUpdate {
+		c.ResourceUpdates = &updated
+		// The policy decides again which values it sets. Its cpuset stays,
+		// because a resize has none.
+		old := c.PolicyResources.GetCpu()
+		c.PolicyResources = nil
+		if old.GetCpus() != "" || old.GetMems() != "" {
+			c.policyResources().Cpu.Cpus = old.GetCpus()
+			c.policyResources().Cpu.Mems = old.GetMems()
+		}
+	}
+	c.setResourceValues()
+
+	return realUpdate
+}
+
+func (c *container) CommitResourceUpdates() {
+	if c.ResourceUpdates != nil {
+		c.Requirements = *c.ResourceUpdates
+		c.ResourceUpdates = nil
+	}
+}
+
+func (c *container) RepeatPolicyResources() {
+	if c.PolicyResources == nil && c.request == nil {
+		return
+	}
+	if req, ok := c.getPendingRequest().(*nri.ContainerUpdate); ok {
+		if req.Linux == nil {
+			req.Linux = &nri.LinuxContainerUpdate{}
+		}
+		if req.Linux.Resources == nil {
+			req.Linux.Resources = &nri.LinuxResources{}
+		}
+		// Values that the policy set before a resize can still be pending.
+		// They do not count any more, so they are replaced.
+		r := c.PolicyResources.Copy()
+		req.Linux.Resources.Cpu, req.Linux.Resources.Memory = r.GetCpu(), r.GetMemory()
+		c.markPending(NRI)
+	}
+}
+
+// policyResources returns the values that the policy has set, for changing
+// them.
+func (c *container) policyResources() *nri.LinuxResources {
+	if c.PolicyResources == nil {
+		c.PolicyResources = &nri.LinuxResources{Cpu: &nri.LinuxCPU{}, Memory: &nri.LinuxMemory{}}
+	}
+	return c.PolicyResources
+}
+
+// setResourceValues gives the container the values that the policy has set,
+// and the values of the kubelet for the others.
+func (c *container) setResourceValues() {
+	r := mergeNRIResources(copyCPUAndMemory(c.PolicyResources), c.KubeletResources)
+	c.ensureLinuxResourcesCPU()
+	c.ensureLinuxResourcesMemory()
+	cpu, mem := c.Ctr.Linux.Resources.Cpu, c.Ctr.Linux.Resources.Memory
+	cpu.Shares, cpu.Quota, cpu.Period = r.Cpu.Shares, r.Cpu.Quota, r.Cpu.Period
+	cpu.Cpus, cpu.Mems = r.Cpu.Cpus, r.Cpu.Mems
+	mem.Limit, mem.Swap = r.Memory.Limit, r.Memory.Swap
+}
+
+// copyCPUAndMemory returns a copy of the CPU and memory resources of r.
+func copyCPUAndMemory(r *nri.LinuxResources) *nri.LinuxResources {
+	return (&nri.LinuxResources{Cpu: r.GetCpu(), Memory: r.GetMemory()}).Copy()
+}
+
+// resourceValues are the values that the kubelet gives a container in every
+// update of its resources. The swap limit is not one of them, because the
+// runtimes do not tell it to the plugins, and they also change it on their own.
+type resourceValues struct {
+	cpuShares, cpuQuota, cpuPeriod, memoryLimit int64
+}
+
+func resourceValuesOf(r *nri.LinuxResources) resourceValues {
+	cpu, mem := r.GetCpu(), r.GetMemory()
+	return resourceValues{
+		cpuShares:   int64(cpu.GetShares().GetValue()),
+		cpuQuota:    cpu.GetQuota().GetValue(),
+		cpuPeriod:   int64(cpu.GetPeriod().GetValue()),
+		memoryLimit: mem.GetLimit().GetValue(),
+	}
+}
+
+// refreshResources takes the CPU and memory values which the runtime has for
+// the container, and the requirements estimated from them, if the values
+// differ from the cached ones. The kubelet can resize a container while the
+// plugin is not running, so the cached values can be old. A value which the
+// runtime does not report is left as it is.
+func (c *container) refreshResources(r *nri.LinuxResources) {
+	cached := copyCPUAndMemory(c.Ctr.GetLinux().GetResources())
+	r = mergeNRIResources(copyCPUAndMemory(r), cached)
+
+	if c.KubeletResources == nil {
+		// The cache file is from a version that did not save which values
+		// the policy had set. The policies of these versions set only CPU
+		// shares, and only guaranteed containers got other shares than those
+		// of their request. The quota tells the request of these containers.
+		if c.GetQOSClass() == v1.PodQOSGuaranteed {
+			for _, cpu := range []*nri.LinuxCPU{cached.GetCpu(), r.GetCpu()} {
+				if v := QuotaToMilliCPU(cpu.GetQuota().GetValue(), int64(cpu.GetPeriod().GetValue())); v > 0 {
+					cpu.Shares = nri.UInt64(MilliCPUToShares(v))
+				}
+			}
+		}
+		c.KubeletResources = cached
+	}
+
+	before, now := resourceValuesOf(cached), resourceValuesOf(r)
+	if now == before {
+		return
+	}
+
+	// The kubelet gives a container all these values at once. So if any of
+	// them is new, all of them are from the kubelet. The cpuset is still that
+	// of the policy.
+	r.Cpu.Cpus, r.Cpu.Mems = "", ""
+	if c.SetResourceUpdates(r) {
+		c.CommitResourceUpdates()
+	} else {
+		c.RepeatPolicyResources()
+	}
+	log.Infof("%s: the runtime changed the resources while the plugin was not running: %+v -> %+v",
+		c.PrettyName(), before, now)
 }
 
 func mergeNRIResources(u *nri.LinuxResources, orig *nri.LinuxResources) *nri.LinuxResources {
 	log.Debugf("merging resource update %+v with fallback/orig %+v", u, orig)
 
+	if orig == nil {
+		orig = &nri.LinuxResources{}
+	}
 	if u.Cpu == nil {
 		u.Cpu = &nri.LinuxCPU{}
 	}
@@ -688,6 +823,8 @@ func (c *container) SaveResources() func() {
 		return nil
 	}
 	resources := proto.Clone(c.Ctr.GetLinux().GetResources()).(*nri.LinuxResources)
+	kubeletResources, policyResources := c.KubeletResources.Copy(), c.PolicyResources.Copy()
+	requirements := c.Requirements
 	updates := c.ResourceUpdates
 	request := cloneRequest(c.request)
 	pending := maps.Clone(c.pending)
@@ -698,6 +835,8 @@ func (c *container) SaveResources() func() {
 		if c.Ctr.Linux != nil {
 			c.Ctr.Linux.Resources = proto.Clone(resources).(*nri.LinuxResources)
 		}
+		c.KubeletResources, c.PolicyResources = kubeletResources.Copy(), policyResources.Copy()
+		c.Requirements = requirements
 		c.ResourceUpdates = updates
 		c.request = cloneRequest(request)
 		c.pending = maps.Clone(pending)
@@ -705,6 +844,34 @@ func (c *container) SaveResources() func() {
 			c.cache.markPending(c)
 		} else {
 			c.cache.clearPending(c)
+		}
+	}
+}
+
+// SaveResourcesOfOthers saves the resources of all containers but c. The
+// function that it returns restores each container whose resources still have
+// the saved values. A policy that refuses an update of c can set another
+// container to the values that it already has, which leaves a needless update
+// pending for it. A container with any other value has really changed, so the
+// runtime needs its update.
+func SaveResourcesOfOthers(cch Cache, c Container) (restoreUnchanged func()) {
+	type saved struct {
+		c         *container
+		resources *nri.LinuxResources
+		restore   func()
+	}
+	var all []saved
+	for _, o := range cch.GetContainers() {
+		if o, ok := o.(*container); ok && o.GetID() != c.GetID() {
+			resources := proto.Clone(o.Ctr.GetLinux().GetResources()).(*nri.LinuxResources)
+			all = append(all, saved{o, resources, o.SaveResources()})
+		}
+	}
+	return func() {
+		for _, s := range all {
+			if proto.Equal(s.resources, s.c.Ctr.GetLinux().GetResources()) {
+				s.restore()
+			}
 		}
 	}
 }
@@ -824,6 +991,7 @@ func (c *container) SetCPUShares(value int64) {
 
 	c.ensureLinuxResourcesCPU()
 	c.Ctr.Linux.Resources.Cpu.Shares = nri.UInt64(value)
+	c.policyResources().Cpu.Shares = nri.UInt64(value)
 }
 
 func (c *container) SetCPUQuota(value int64) {
@@ -841,6 +1009,7 @@ func (c *container) SetCPUQuota(value int64) {
 
 	c.ensureLinuxResourcesCPU()
 	c.Ctr.Linux.Resources.Cpu.Quota = nri.Int64(value)
+	c.policyResources().Cpu.Quota = nri.Int64(value)
 }
 
 func (c *container) SetCPUPeriod(value int64) {
@@ -858,6 +1027,7 @@ func (c *container) SetCPUPeriod(value int64) {
 
 	c.ensureLinuxResourcesCPU()
 	c.Ctr.Linux.Resources.Cpu.Period = nri.UInt64(uint64(value))
+	c.policyResources().Cpu.Period = nri.UInt64(uint64(value))
 }
 
 func (c *container) SetCpusetCpus(value string) {
@@ -875,6 +1045,7 @@ func (c *container) SetCpusetCpus(value string) {
 
 	c.ensureLinuxResourcesCPU()
 	c.Ctr.Linux.Resources.Cpu.Cpus = value
+	c.policyResources().Cpu.Cpus = value
 }
 
 func (c *container) SetCpusetMems(value string) {
@@ -892,6 +1063,7 @@ func (c *container) SetCpusetMems(value string) {
 
 	c.ensureLinuxResourcesCPU()
 	c.Ctr.Linux.Resources.Cpu.Mems = value
+	c.policyResources().Cpu.Mems = value
 }
 
 func (c *container) SetMemoryLimit(value int64) {
@@ -909,6 +1081,7 @@ func (c *container) SetMemoryLimit(value int64) {
 
 	c.ensureLinuxResourcesMemory()
 	c.Ctr.Linux.Resources.Memory.Limit = nri.Int64(value)
+	c.policyResources().Memory.Limit = nri.Int64(value)
 }
 
 func (c *container) SetMemorySwap(value int64) {
@@ -926,6 +1099,7 @@ func (c *container) SetMemorySwap(value int64) {
 
 	c.ensureLinuxResourcesMemory()
 	c.Ctr.Linux.Resources.Memory.Swap = nri.Int64(value)
+	c.policyResources().Memory.Swap = nri.Int64(value)
 }
 
 // Scheduling properties can be set only during container creation.
