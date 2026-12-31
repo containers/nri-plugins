@@ -502,7 +502,11 @@ func (s *Script) DeleteAllPodsIn(ns string) {
 }
 
 // ResizeContainer is an in-place resize of the resources of a container of
-// a pod, which the runtime gives the policy as a resource update.
+// a pod, which the runtime gives the policy as a resource update. With no
+// plugin running, the step does nothing: the runtime applies the resize
+// without the policy, and the pods of the next SyncWithRuntimePods have the
+// new size. A resize which the policy refuses is tried again after later
+// steps, see Harness.ResizeContainer.
 func (s *Script) ResizeContainer(ns, pod, ctr string, res Resources) {
 	s.t.Helper()
 	if s.h == nil || s.skipping != "" {
@@ -512,13 +516,19 @@ func (s *Script) ResizeContainer(ns, pod, ctr string, res Resources) {
 		s.e2e.resize(ns, pod, ctr, res, true)
 		return
 	}
+	if !s.launched {
+		s.e2e.refuse("a resize with no plugin running, which leaves the cpuset as it is")
+		return
+	}
 	ns = canonicalNamespace(ns)
 	p, ok := s.h.Pods[pod]
 	require.True(s.t, ok && canonicalNamespace(p.GetNamespace()) == ns, "no pod %s/%s to resize", ns, pod)
 	// The allocation is read through the harness rather than through CPUs,
 	// which counts a Go state read of an assertion.
 	before, _ := s.h.Allowed(ctr)
-	s.h.ResizeContainer(pod, ctr, res)
+	// A refused resize is no failure of the test: the pod shows the error,
+	// and the kubelet retries the resize, as the harness does.
+	_ = s.h.ResizeContainer(pod, ctr, res)
 	after, _ := s.h.Allowed(ctr)
 	s.e2e.resize(ns, pod, ctr, res, !before.Equals(after))
 }
