@@ -1249,7 +1249,7 @@ func TestContainerRealUpdate(t *testing.T) {
 
 // TestCacheDoesNotRestoreResourceUpdates checks that a pending update is not
 // saved, and that a file of an earlier version, which saved one, is read
-// without it.
+// without it. The requirements of the container are then what the runtime has.
 func TestCacheDoesNotRestoreResourceUpdates(t *testing.T) {
 	dir := t.TempDir()
 	cch, err := cache.NewCache(cache.Options{CacheDir: dir})
@@ -1257,7 +1257,17 @@ func TestCacheDoesNotRestoreResourceUpdates(t *testing.T) {
 
 	nriPod := makePod(WithCgroupParent("/kubepods/pod"))
 	nriCtr := makeCtr(WithCtrPodID(nriPod.GetId()), WithCtrState(cache.ContainerStateRunning))
-	nriCtr.Linux = &nri.LinuxContainer{Resources: guaranteedResources(1000)}
+	nriCtr.Linux = &nri.LinuxContainer{Resources: guaranteedResources(200)}
+	// The shares which the kubelet gives for 200m estimate as 199m.
+	exact := corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("200m")},
+		Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("200m")},
+	}
+	data, err := json.Marshal(map[string]any{
+		"containers": map[string]corev1.ResourceRequirements{nriCtr.GetName(): exact},
+	})
+	require.NoError(t, err)
+	nriPod.Annotations = map[string]string{cache.AnnotatedResourcesKey: string(data)}
 	cch.InsertPod(nriPod, nil)
 	ctr, err := cch.InsertContainer(nriCtr)
 	require.NoError(t, err)
@@ -1275,20 +1285,171 @@ func TestCacheDoesNotRestoreResourceUpdates(t *testing.T) {
 
 	// An earlier version saved every update beside the old values, even if its
 	// policy had refused the update.
-	data := readFile()
+	ctr.SetCPUShares(512)
+	data = readFile()
 	var file map[string]any
 	require.NoError(t, json.Unmarshal(data, &file))
 	saved := file["Containers"].(map[string]any)[nriCtr.GetId()].(map[string]any)
 	saved["ResourceUpdates"] = map[string]any{"requests": map[string]any{"cpu": "2"}}
+	delete(saved, "KubeletResources")
 	data, err = json.Marshal(file)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "cache"), data, 0600))
 
-	cch, err = cache.NewCache(cache.Options{CacheDir: dir})
-	require.NoError(t, err)
-	ctr, ok := cch.LookupContainer(nriCtr.GetId())
-	require.True(t, ok)
-	require.Equal(t, int64(1000), cpuRequest(t, ctr.GetResourceRequirements()))
-	_, ok = ctr.GetResourceUpdates()
-	require.False(t, ok, "a restored update is pending")
+	// The runtime has the new values only if the policy had accepted the
+	// update. Its CPU shares can be those of the policy.
+	for _, tc := range []struct {
+		name          string
+		milliCPU, mem int64
+		shares        int64
+	}{
+		{name: "refused", milliCPU: 200, mem: 100, shares: 204},
+		{name: "refused, shares of the policy", milliCPU: 200, mem: 100, shares: 512},
+		{name: "accepted", milliCPU: 2000, mem: 100, shares: 2048},
+		{name: "accepted, shares of the policy", milliCPU: 2000, mem: 100, shares: 512},
+		{name: "accepted memory, shares of the policy", milliCPU: 200, mem: 200, shares: 512},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cch, err := cache.NewCache(cache.Options{CacheDir: dir})
+			require.NoError(t, err)
+			ctr, ok := cch.LookupContainer(nriCtr.GetId())
+			require.True(t, ok)
+			require.Equal(t, exact, ctr.GetResourceRequirements())
+			_, ok = ctr.GetResourceUpdates()
+			require.False(t, ok, "a restored update is pending")
+
+			res := guaranteedResources(tc.milliCPU)
+			res.Cpu.Shares = nri.UInt64(tc.shares)
+			res.Memory.Limit = nri.Int64(tc.mem << 20)
+			cch.RefreshContainers([]*nri.Container{runtimeCtr(ctr, res)})
+			requirements := ctr.GetResourceRequirements()
+			if tc.milliCPU == 200 && tc.mem == 100 {
+				require.Equal(t, exact, requirements)
+			} else {
+				require.InDelta(t, tc.milliCPU, cpuRequest(t, requirements), 1)
+				require.Equal(t, tc.mem<<20, requirements.Limits.Memory().Value())
+			}
+
+			res = guaranteedResources(tc.milliCPU)
+			res.Memory.Limit = nri.Int64(tc.mem << 20)
+			require.False(t, ctr.SetResourceUpdates(res), "the values of the kubelet are a real update")
+		})
+	}
+}
+
+// runtimeCtr returns the container as the runtime lists it at a
+// synchronization, with the given resources.
+func runtimeCtr(ctr cache.Container, res *nri.LinuxResources) *nri.Container {
+	return &nri.Container{
+		Id:           ctr.GetID(),
+		PodSandboxId: ctr.GetPodID(),
+		Name:         ctr.GetName(),
+		State:        cache.ContainerStateRunning,
+		Linux:        &nri.LinuxContainer{Resources: res},
+	}
+}
+
+func TestRefreshContainersTakesResourcesChangedWhileAway(t *testing.T) {
+	cch, ctr := makeRunningCtr(t)
+
+	// The runtime keeps the cpuset of the policy.
+	res := guaranteedResources(2000)
+	res.Cpu.Cpus = "2-3"
+	cch.RefreshContainers([]*nri.Container{runtimeCtr(ctr, res)})
+
+	require.Equal(t, int64(2000), cpuRequest(t, ctr.GetResourceRequirements()))
+	_, ok := ctr.GetResourceUpdates()
+	require.False(t, ok, "a refresh left an update pending")
+	require.Equal(t, int64(2048), ctr.GetCPUShares())
+	require.Equal(t, int64(200000), ctr.GetCPUQuota())
+	require.Equal(t, "2-3", ctr.GetCpusetCpus())
+}
+
+func TestRefreshContainersKeepsUnchangedRequirements(t *testing.T) {
+	// The webhook annotates exact requirements, which the shares the
+	// kubelet gives for 200m estimate as 199m.
+	exact := corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("200m")},
+		Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("200m")},
+	}
+	cch, ctr := makeAnnotatedCtr(t, exact, 200)
+
+	// The runtime does not report the memory limit, so the cached one stays.
+	res := guaranteedResources(200)
+	res.Memory.Limit = nil
+	cch.RefreshContainers([]*nri.Container{runtimeCtr(ctr, res)})
+
+	require.Equal(t, exact, ctr.GetResourceRequirements())
+}
+
+// TestRefreshContainersWithPolicyValues checks that the values of a policy do
+// not become requirements of the container, and that the values of the kubelet
+// do.
+func TestRefreshContainersWithPolicyValues(t *testing.T) {
+	// kubeletGave is what the runtime has after an update of the kubelet that
+	// no plugin changed. It keeps the cpuset of the policy.
+	kubeletGave := func(milliCPU int64) *nri.LinuxResources {
+		r := guaranteedResources(milliCPU)
+		r.Memory.Swap = nri.Int64(r.Memory.Limit.GetValue())
+		r.Cpu.Cpus, r.Cpu.Mems = policyValues.Cpu.Cpus, policyValues.Cpu.Mems
+		return r
+	}
+	// A runtime sets the swap limit on its own when the memory limit changes,
+	// and it does not tell the plugins about it.
+	otherSwap := policyValues.Copy()
+	otherSwap.Memory.Swap = nri.Int64(200 << 20)
+	for _, tc := range []struct {
+		name     string
+		runtime  *nri.LinuxResources
+		request  int64
+		expected *nri.LinuxResources // of the container
+		repeated bool                // the runtime needs the values of the policy
+	}{
+		{
+			name:     "nothing changed",
+			runtime:  policyValues,
+			request:  1000,
+			expected: policyValues,
+		},
+		{
+			name:     "the runtime changed the swap limit",
+			runtime:  otherSwap,
+			request:  1000,
+			expected: policyValues,
+		},
+		{
+			name:     "the kubelet repeated its values",
+			runtime:  kubeletGave(1000),
+			request:  1000,
+			expected: policyValues,
+			repeated: true,
+		},
+		{
+			name:     "the kubelet resized the container",
+			runtime:  kubeletGave(2000),
+			request:  2000,
+			expected: kubeletGave(2000),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cch, ctr := makeRunningCtr(t)
+			setPolicyValues(ctr)
+			ctr.ClearPendingUpdate()
+
+			cch.RefreshContainers([]*nri.Container{runtimeCtr(ctr, tc.runtime.Copy())})
+			require.Equal(t, tc.request, cpuRequest(t, ctr.GetResourceRequirements()))
+			requireEqualResources(t, tc.expected, resourcesOf(ctr))
+			if tc.repeated {
+				requireEqualResources(t, policyValues, ctr.PeekPendingUpdate().GetLinux().GetResources())
+			} else {
+				require.Nil(t, ctr.PeekPendingUpdate())
+			}
+
+			// If the policy no longer sets a cpuset, the container has the
+			// one that it was created with.
+			ctr.SetCpusetCpus("")
+			require.False(t, ctr.SetResourceUpdates(guaranteedResources(tc.request)))
+			require.Equal(t, "2-3", ctr.GetCpusetCpus())
+		})
+	}
 }
