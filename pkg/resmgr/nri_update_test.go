@@ -16,21 +16,39 @@ package resmgr
 
 import (
 	"context"
+	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 
 	nriapi "github.com/containerd/nri/pkg/api"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
+	corev1 "k8s.io/api/core/v1"
 
 	"github.com/containers/nri-plugins/pkg/resmgr/cache"
+	"github.com/containers/nri-plugins/pkg/resmgr/policy"
 )
 
-// updatePolicy counts the resource updates it is asked for.
+// updatePolicy counts the resource updates it is asked for, and refuses them
+// with err. It saves the cache while it decides, as the topology-aware policy
+// does.
 type updatePolicy struct {
 	releasePolicy
-	updates int
+	updates  int
+	err      error
+	cache    cache.Cache
+	cacheDir string
 	// during runs in UpdateResources, before the policy answers.
 	during func(c cache.Container)
+	// zoneReads counts the reads of the topology zones, which the resource
+	// manager does when it updates the node resources.
+	zoneReads int
+}
+
+func (p *updatePolicy) GetTopologyZones() []*policy.TopologyZone {
+	p.zoneReads++
+	return nil
 }
 
 func (p *updatePolicy) UpdateResources(c cache.Container) error {
@@ -38,7 +56,10 @@ func (p *updatePolicy) UpdateResources(c cache.Container) error {
 	if p.during != nil {
 		p.during(c)
 	}
-	return nil
+	if err := p.cache.Save(); err != nil {
+		return err
+	}
+	return p.err
 }
 
 // guaranteedResources are the resources the kubelet gives a guaranteed
@@ -62,16 +83,26 @@ func guaranteedResources(milliCPU int64) *nriapi.LinuxResources {
 func newUpdateTest(t *testing.T) (*resmgr, *updatePolicy, cache.Container) {
 	t.Helper()
 
-	m, _ := newTestUpdate(t, &testStub{})
-	pol := &updatePolicy{}
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+	require.NoError(t, os.Mkdir(cacheDir, 0700))
+	m, _ := newTestUpdateIn(t, &testStub{}, cacheDir)
+	pol := &updatePolicy{cache: m.cache, cacheDir: cacheDir}
 	m.policy = pol
 	m.nri.byname = map[string]cache.Container{}
 	m.cache.DeleteContainer("test-container")
 
+	return m, pol, addContainer(t, m, "ctr")
+}
+
+// addContainer adds a guaranteed container of 1 CPU, which the policy has
+// pinned to CPUs 2-3, to the cache.
+func addContainer(t *testing.T, m *resmgr, id string) cache.Container {
+	t.Helper()
+
 	c, err := m.cache.InsertContainer(&nriapi.Container{
-		Id:           "ctr",
+		Id:           id,
 		PodSandboxId: "test-pod",
-		Name:         "ctr",
+		Name:         id,
 		State:        cache.ContainerStateRunning,
 		Linux:        &nriapi.LinuxContainer{Resources: guaranteedResources(1000)},
 	})
@@ -79,8 +110,8 @@ func newUpdateTest(t *testing.T) (*resmgr, *updatePolicy, cache.Container) {
 	c.SetCpusetCpus("2-3")
 	c.SetCpusetMems("0")
 	c.ClearPendingUpdate()
-
-	return m, pol, c
+	c.ClearPending(cache.NRI)
+	return c
 }
 
 // updateContainer sends an UpdateContainer of the container with the
@@ -131,6 +162,133 @@ func requirePolicyValues(t *testing.T, u *nriapi.ContainerUpdate) {
 	}
 	actual := u.GetLinux().GetResources()
 	require.True(t, proto.Equal(expected, actual), "expected %v, got %v", expected, actual)
+}
+
+func readCacheFile(t *testing.T, pol *updatePolicy) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(pol.cacheDir, "cache"))
+	require.NoError(t, err)
+	return string(data)
+}
+
+func requestOf(c cache.Container) int64 {
+	qty := c.GetResourceRequirements().Requests[corev1.ResourceCPU]
+	return qty.MilliValue()
+}
+
+func TestUpdateContainerCommitsAcceptedUpdate(t *testing.T) {
+	m, pol, c := newUpdateTest(t)
+
+	updates, err := updateContainer(m, c, guaranteedResources(2000))
+	require.NoError(t, err)
+	require.Equal(t, 1, pol.updates)
+	require.Equal(t, int64(2000), requestOf(c))
+	_, pending := c.GetResourceUpdates()
+	require.False(t, pending, "an accepted update is still pending")
+	require.Equal(t, 1, pol.zoneReads, "the node resources were not updated")
+
+	// The reply repeats the cpuset, which the policy left as it was.
+	cpu := updateOf(t, updates, c).GetLinux().GetResources().GetCpu()
+	require.Equal(t, "2-3", cpu.GetCpus())
+	require.Equal(t, "0", cpu.GetMems())
+
+	// The policy sees the values of the kubelet, and the reply has those that
+	// it sets.
+	pol.during = func(c cache.Container) {
+		require.Equal(t, int64(300000), c.GetCPUQuota())
+		setPolicyValues(c)
+	}
+	updates, err = updateContainer(m, c, guaranteedResources(3000))
+	require.NoError(t, err)
+	require.Equal(t, int64(3000), requestOf(c))
+	requirePolicyValues(t, updateOf(t, updates, c))
+}
+
+// TestUpdateContainerRefusalKeepsOnlyRealChanges checks that a refused update
+// leaves an update pending for another container only if the policy changed
+// the container.
+func TestUpdateContainerRefusalKeepsOnlyRealChanges(t *testing.T) {
+	m, pol, c := newUpdateTest(t)
+	m.cache.ConfigureRDTControl(true)
+	m.cache.ConfigureBlockIOControl(true)
+	same, waiting := addContainer(t, m, "same"), addContainer(t, m, "waiting")
+	waiting.SetCpusetCpus("1")
+	changes := map[string]func(cache.Container){
+		"shares":  func(c cache.Container) { c.SetCPUShares(512) },
+		"quota":   func(c cache.Container) { c.SetCPUQuota(30000) },
+		"period":  func(c cache.Container) { c.SetCPUPeriod(50000) },
+		"cpus":    func(c cache.Container) { c.SetCpusetCpus("5") },
+		"mems":    func(c cache.Container) { c.SetCpusetMems("0-1") },
+		"limit":   func(c cache.Container) { c.SetMemoryLimit(50 << 20) },
+		"swap":    func(c cache.Container) { c.SetMemorySwap(60 << 20) },
+		"rdt":     func(c cache.Container) { c.SetRDTClass("gold") },
+		"blockio": func(c cache.Container) { c.SetBlockIOClass("fast") },
+	}
+	for name := range changes {
+		addContainer(t, m, name)
+	}
+	expected := map[string]*nriapi.ContainerUpdate{}
+	pol.err = errors.New("no room")
+	pol.during = func(cache.Container) {
+		// The policy sets a container to its values, as it does when it
+		// gives the others back what they had.
+		same.SetCPUShares(same.GetCPUShares())
+		same.SetCpusetCpus(same.GetCpusetCpus())
+		same.SetCpusetMems(same.GetCpusetMems())
+		for name, change := range changes {
+			changed, _ := m.cache.LookupContainer(name)
+			change(changed)
+			expected[name] = proto.Clone(changed.PeekPendingUpdate()).(*nriapi.ContainerUpdate)
+		}
+	}
+
+	_, err := updateContainer(m, c, guaranteedResources(2000))
+	require.Error(t, err)
+	require.Nil(t, c.PeekPendingUpdate())
+	require.Nil(t, same.PeekPendingUpdate(), "an update without changes is pending")
+	require.Equal(t, "1", waiting.PeekPendingUpdate().GetLinux().GetResources().GetCpu().GetCpus(), "an update that was pending is lost")
+	for name := range changes {
+		changed, _ := m.cache.LookupContainer(name)
+		require.True(t, proto.Equal(expected[name], changed.PeekPendingUpdate()), "%s: expected %v, got %v",
+			name, expected[name], changed.PeekPendingUpdate())
+		require.True(t, changed.HasPending(cache.NRI), name)
+	}
+}
+
+func TestUpdateContainerRetriesRefusedUpdate(t *testing.T) {
+	m, pol, c := newUpdateTest(t)
+	setPolicyValues(c)
+	c.ClearPendingUpdate()
+	pol.err = errors.New("no room")
+	require.NoError(t, m.cache.Save())
+	before := readCacheFile(t, pol)
+
+	for i := 1; i <= 2; i++ {
+		_, err := updateContainer(m, c, guaranteedResources(2000))
+		require.Error(t, err, "UpdateContainer #%d succeeded", i)
+		require.Equal(t, i, pol.updates)
+		require.Equal(t, int64(1000), requestOf(c))
+		_, pending := c.GetResourceUpdates()
+		require.False(t, pending, "a refused update is still pending")
+		require.Equal(t, int64(30000), c.GetCPUQuota())
+		// The kubelet repeats a refused update again and again.
+		require.Nil(t, c.PeekPendingUpdate(), "a refused update left an update for the runtime")
+		require.Equal(t, before, readCacheFile(t, pol), "a refused update changed the cache file")
+		require.Zero(t, pol.zoneReads, "a refused update updated the node resources")
+	}
+
+	// Once the policy accepts the retry, it is committed.
+	pol.err = nil
+	_, err := updateContainer(m, c, guaranteedResources(2000))
+	require.NoError(t, err)
+	require.Equal(t, int64(2000), requestOf(c))
+	// The file has the update, although the policy saved the cache before
+	// the update was accepted.
+	loaded, err := cache.NewCache(cache.Options{CacheDir: pol.cacheDir})
+	require.NoError(t, err)
+	lc, ok := loaded.LookupContainer(c.GetID())
+	require.True(t, ok)
+	require.Equal(t, int64(2000), requestOf(lc), "the saved cache does not have the accepted update")
 }
 
 // TestUpdateContainerIdenticalUpdate checks the reply to an update that

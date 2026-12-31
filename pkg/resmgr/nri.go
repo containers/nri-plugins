@@ -649,18 +649,37 @@ func (p *nriPlugin) UpdateContainer(ctx context.Context, pod *api.PodSandbox, co
 		return nil, nil
 	}
 
+	// The update is pending until the policy accepts it. A refused update
+	// leaves the container as it was, because the runtime then applies
+	// nothing.
+	restore := c.SaveResources()
 	if realUpdates := c.SetResourceUpdates(res); !realUpdates {
 		nri.Warnf("UpdateContainer with identical resources, short-circuiting it...")
-		c.RepeatPolicyResources()
 	} else {
 		old := c.GetResourceRequirements()
 		upd, _ := c.GetResourceUpdates()
-		nri.Warnf("UpdateContainer with real resource changes: %s -> %s",
-			old.String(), upd.String())
+		// A policy can save the cache while it decides. The file must
+		// not get the update before the policy accepts it.
+		m.cache.BlockSave()
+		restoreUnchanged := cache.SaveResourcesOfOthers(m.cache, c)
 		if err := m.policy.UpdateResources(c); err != nil {
+			restore()
+			restoreUnchanged()
+			m.cache.DropSaveBlock()
 			return nil, fmt.Errorf("failed to update resources: %w", err)
 		}
+		nri.Warnf("UpdateContainer with real resource changes: %s -> %s",
+			old.String(), upd.String())
+		c.CommitResourceUpdates()
+		if err := m.cache.UnblockSave(); err != nil {
+			nri.Warnf("failed to save cache: %v", err)
+		}
+		m.updateNodeResources()
 	}
+
+	// The runtime gives the container the values of the kubelet, except for
+	// those that the reply has.
+	c.RepeatPolicyResources()
 
 	return p.getPendingUpdates(nil), nil
 }
