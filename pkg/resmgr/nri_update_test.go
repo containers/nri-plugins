@@ -39,7 +39,8 @@ type updatePolicy struct {
 	err      error
 	cache    cache.Cache
 	cacheDir string
-	// during runs in UpdateResources, before the policy answers.
+	// during runs in UpdateResources, before the policy answers, and in
+	// ReleaseResources.
 	during func(c cache.Container)
 	// zoneReads counts the reads of the topology zones, which the resource
 	// manager does when it updates the node resources.
@@ -53,6 +54,13 @@ func (p *updatePolicy) GetTopologyZones() []*policy.TopologyZone {
 }
 
 func (p *updatePolicy) ForgetRefusedUpdates() { p.forgets++ }
+
+func (p *updatePolicy) ReleaseResources(c cache.Container) error {
+	if p.during != nil {
+		p.during(c)
+	}
+	return nil
+}
 
 func (p *updatePolicy) UpdateResources(c cache.Container) error {
 	p.updates++
@@ -174,6 +182,16 @@ func readCacheFile(t *testing.T, pol *updatePolicy) string {
 	return string(data)
 }
 
+// loadContainer returns the container as the cache file has it.
+func loadContainer(t *testing.T, pol *updatePolicy, id string) cache.Container {
+	t.Helper()
+	loaded, err := cache.NewCache(cache.Options{CacheDir: pol.cacheDir})
+	require.NoError(t, err)
+	c, ok := loaded.LookupContainer(id)
+	require.True(t, ok)
+	return c
+}
+
 func requestOf(c cache.Container) int64 {
 	qty := c.GetResourceRequirements().Requests[corev1.ResourceCPU]
 	return qty.MilliValue()
@@ -287,11 +305,41 @@ func TestUpdateContainerRetriesRefusedUpdate(t *testing.T) {
 	require.Equal(t, int64(2000), requestOf(c))
 	// The file has the update, although the policy saved the cache before
 	// the update was accepted.
-	loaded, err := cache.NewCache(cache.Options{CacheDir: pol.cacheDir})
-	require.NoError(t, err)
-	lc, ok := loaded.LookupContainer(c.GetID())
-	require.True(t, ok)
-	require.Equal(t, int64(2000), requestOf(lc), "the saved cache does not have the accepted update")
+	require.Equal(t, int64(2000), requestOf(loadContainer(t, pol, c.GetID())),
+		"the saved cache does not have the accepted update")
+}
+
+// TestPolicyValuesAreSaved checks that the cache file has the values that a
+// policy sets in any container, whatever makes the policy set them.
+func TestPolicyValuesAreSaved(t *testing.T) {
+	for name, event := range map[string]func(m *resmgr, c cache.Container, set func()) error{
+		"a container is resized": func(m *resmgr, c cache.Container, _ func()) error {
+			_, err := updateContainer(m, c, guaranteedResources(2000))
+			return err
+		},
+		"a container stops": func(m *resmgr, c cache.Container, _ func()) error {
+			_, err := m.nri.StopContainer(context.Background(), testPodSandbox(), &nriapi.Container{Id: c.GetID()})
+			return err
+		},
+		"the policy acts on its own": func(m *resmgr, _ cache.Container, set func()) error {
+			set()
+			return m.UpdateContainers()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, pol, c := newUpdateTest(t)
+			other := addContainer(t, m, "other")
+			require.NoError(t, m.cache.Save())
+			set := func() { setPolicyValues(other) }
+			pol.during = func(cache.Container) { set() }
+
+			require.NoError(t, event(m, c, set))
+			saved := loadContainer(t, pol, "other")
+			require.Equal(t, int64(512), saved.GetCPUShares())
+			require.Equal(t, int64(30000), saved.GetCPUQuota())
+			require.Equal(t, int64(50<<20), saved.GetMemoryLimit())
+		})
+	}
 }
 
 // TestUpdateContainerIdenticalUpdate checks the reply to an update that

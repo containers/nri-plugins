@@ -662,18 +662,16 @@ func (p *nriPlugin) UpdateContainer(ctx context.Context, pod *api.PodSandbox, co
 		// not get the update before the policy accepts it.
 		m.cache.BlockSave()
 		restoreUnchanged := cache.SaveResourcesOfOthers(m.cache, c)
-		if err := m.policy.UpdateResources(c); err != nil {
+		err := m.policy.UpdateResources(c)
+		m.cache.DropSaveBlock()
+		if err != nil {
 			restore()
 			restoreUnchanged()
-			m.cache.DropSaveBlock()
 			return nil, fmt.Errorf("failed to update resources: %w", err)
 		}
 		nri.Warnf("UpdateContainer with real resource changes: %s -> %s",
 			old.String(), upd.String())
 		c.CommitResourceUpdates()
-		if err := m.cache.UnblockSave(); err != nil {
-			nri.Warnf("failed to save cache: %v", err)
-		}
 		m.updateNodeResources()
 	}
 
@@ -813,6 +811,9 @@ func (p *nriPlugin) pushOnce() (changed bool, retErr error) {
 func (p *nriPlugin) startPush() []*api.ContainerUpdate {
 	// The copies are sent without the lock held, while the originals may change.
 	updates := p.peekPendingUpdates(nil)
+	if len(updates) > 0 {
+		p.saveCache()
+	}
 	if p.inFlight == nil {
 		p.inFlight = make(map[string]struct{})
 	}
@@ -924,12 +925,23 @@ func (p *nriPlugin) getPendingAdjustment(container *api.Container) *api.Containe
 // request, and clears them from their containers as it does so. Nothing tells us
 // whether the runtime applied the updates it was handed this way, so there is no
 // later point to clear them at, and keeping them would repeat them in every
-// response from here on.
+// response from here on. It also saves the cache.
 func (p *nriPlugin) getPendingUpdates(skip *api.Container) []*api.ContainerUpdate {
 	updates := p.peekPendingUpdates(skip)
 	p.clearPendingUpdates(updates, nil)
+	p.saveCache()
 
 	return updates
+}
+
+// saveCache saves the cache before the runtime gets values that the policy has
+// set. The runtime keeps them while the plugin is not running, so the file must
+// have them, too. Otherwise the plugin would take them for values of the kubelet
+// at its next start.
+func (p *nriPlugin) saveCache() {
+	if err := p.resmgr.cache.Save(); err != nil {
+		nri.Warnf("failed to save cache: %v", err)
+	}
 }
 
 func (p *nriPlugin) setDefaultClasses(c cache.Container, request any) {
