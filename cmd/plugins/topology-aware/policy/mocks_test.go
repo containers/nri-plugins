@@ -148,6 +148,8 @@ func (m *mockContainer) SetResourceUpdates(*nri.LinuxResources) bool {
 func (m *mockContainer) GetResourceUpdates() (v1.ResourceRequirements, bool) {
 	return v1.ResourceRequirements{}, false
 }
+func (m *mockContainer) RepeatPolicyResources() {
+}
 func (m *mockContainer) SaveResources() func() {
 	return func() {}
 }

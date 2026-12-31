@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 
 	nri "github.com/containerd/nri/pkg/api"
 	"sigs.k8s.io/yaml"
@@ -911,9 +912,11 @@ func TestContainerSaveResources(t *testing.T) {
 	// values are what a container shows of the saved things.
 	values := func(c cache.Container) string {
 		upd, hasUpd := c.GetResourceUpdates()
-		return fmt.Sprintf("cpus %q mems %q shares %d quota %d period %d limit %d swap %d update %v %v pending %v",
+		saved, err := json.Marshal(c) // what the cache file has of it
+		require.NoError(t, err)
+		return fmt.Sprintf("cpus %q mems %q shares %d quota %d period %d limit %d swap %d update %v %v pending %v saved %s",
 			c.GetCpusetCpus(), c.GetCpusetMems(), c.GetCPUShares(), c.GetCPUQuota(), c.GetCPUPeriod(),
-			c.GetMemoryLimit(), c.GetMemorySwap(), upd, hasUpd, c.GetPending())
+			c.GetMemoryLimit(), c.GetMemorySwap(), upd, hasUpd, c.GetPending(), saved)
 	}
 
 	t.Run("with a pending update", func(t *testing.T) {
@@ -958,8 +961,8 @@ func TestContainerSaveResources(t *testing.T) {
 }
 
 // TestContainerSaveResourcesOfSparseContainers checks that a container that
-// the runtime lists with some of its resources missing can be saved and
-// restored.
+// the runtime lists with some of its resources missing can be updated, and
+// saved and restored.
 func TestContainerSaveResourcesOfSparseContainers(t *testing.T) {
 	for name, linux := range map[string]*nri.LinuxContainer{
 		"no Linux data": nil,
@@ -972,8 +975,191 @@ func TestContainerSaveResourcesOfSparseContainers(t *testing.T) {
 			nriCtr.Linux = linux
 			_, _, ctrs := makePopulatedCache(t, []*nri.PodSandbox{nriPod}, []*nri.Container{nriCtr})
 
-			restore := ctrs[0].SaveResources()
+			ctr := ctrs[0]
+			ctr.SaveResources()() // restoring without any change is harmless
+			restore := ctr.SaveResources()
+			require.True(t, ctr.SetResourceUpdates(guaranteedResources(2000)))
 			restore()
 		})
 	}
+}
+
+func cpuRequest(t *testing.T, r corev1.ResourceRequirements) int64 {
+	t.Helper()
+	qty, ok := r.Requests[corev1.ResourceCPU]
+	require.True(t, ok, "no CPU request in %v", r)
+	return qty.MilliValue()
+}
+
+// makeAnnotatedCtr returns a cache with a running guaranteed container of
+// milliCPU, whose pod has the requirements as the annotation of the webhook,
+// and the container.
+func makeAnnotatedCtr(t *testing.T, requirements corev1.ResourceRequirements, milliCPU int64) (cache.Cache, cache.Container) {
+	t.Helper()
+
+	nriPod := makePod(WithCgroupParent("/kubepods/pod"))
+	nriCtr := makeCtr(WithCtrPodID(nriPod.GetId()), WithCtrState(cache.ContainerStateRunning))
+	nriCtr.Linux = &nri.LinuxContainer{Resources: guaranteedResources(milliCPU)}
+	data, err := json.Marshal(map[string]any{
+		"containers": map[string]corev1.ResourceRequirements{nriCtr.GetName(): requirements},
+	})
+	require.NoError(t, err)
+	nriPod.Annotations = map[string]string{cache.AnnotatedResourcesKey: string(data)}
+	c, _, ctrs := makePopulatedCache(t, []*nri.PodSandbox{nriPod}, []*nri.Container{nriCtr})
+	require.Equal(t, requirements, ctrs[0].GetResourceRequirements())
+	return c, ctrs[0]
+}
+
+// requirementsWithStorage has a request which no cgroup parameter gives, so
+// an estimate cannot have it.
+var requirementsWithStorage = corev1.ResourceRequirements{
+	Requests: corev1.ResourceList{
+		corev1.ResourceCPU:              resource.MustParse("1"),
+		corev1.ResourceMemory:           resource.MustParse("100Mi"),
+		corev1.ResourceEphemeralStorage: resource.MustParse("1Gi"),
+	},
+	Limits: corev1.ResourceList{
+		corev1.ResourceCPU:    resource.MustParse("1"),
+		corev1.ResourceMemory: resource.MustParse("100Mi"),
+	},
+}
+
+// TestContainerUpdateToSharesOfPolicy checks that a resize is a real update
+// even if a policy has already set the CPU shares that it has. The
+// topology-aware policy sets the shares for the CPUs of the container, which
+// can be more or less than its request.
+func TestContainerUpdateToSharesOfPolicy(t *testing.T) {
+	_, ctr := makeRunningCtr(t)
+
+	ctr.SetCPUShares(2048)
+	res := guaranteedResources(1000)
+	res.Cpu.Shares = nri.UInt64(2048)
+	require.True(t, ctr.SetResourceUpdates(res))
+	upd, ok := ctr.GetResourceUpdates()
+	require.True(t, ok)
+	require.Equal(t, int64(2000), cpuRequest(t, upd))
+}
+
+// policyValues are values that a policy sets. They differ from those of
+// guaranteedResources.
+var policyValues = &nri.LinuxResources{
+	Cpu: &nri.LinuxCPU{
+		Shares: nri.UInt64(512),
+		Quota:  nri.Int64(30000),
+		Period: nri.UInt64(50000),
+		Cpus:   "5",
+		Mems:   "1",
+	},
+	Memory: &nri.LinuxMemory{
+		Limit: nri.Int64(50 << 20),
+		Swap:  nri.Int64(60 << 20),
+	},
+}
+
+// setPolicyValues sets the policyValues as a policy does.
+func setPolicyValues(c cache.Container) {
+	c.SetCPUShares(int64(policyValues.Cpu.Shares.GetValue()))
+	c.SetCPUQuota(policyValues.Cpu.Quota.GetValue())
+	c.SetCPUPeriod(int64(policyValues.Cpu.Period.GetValue()))
+	c.SetCpusetCpus(policyValues.Cpu.Cpus)
+	c.SetCpusetMems(policyValues.Cpu.Mems)
+	c.SetMemoryLimit(policyValues.Memory.Limit.GetValue())
+	c.SetMemorySwap(policyValues.Memory.Swap.GetValue())
+}
+
+// resourcesOf returns the CPU and memory values of the container.
+func resourcesOf(c cache.Container) *nri.LinuxResources {
+	return &nri.LinuxResources{
+		Cpu: &nri.LinuxCPU{
+			Shares: nri.UInt64(c.GetCPUShares()),
+			Quota:  nri.Int64(c.GetCPUQuota()),
+			Period: nri.UInt64(c.GetCPUPeriod()),
+			Cpus:   c.GetCpusetCpus(),
+			Mems:   c.GetCpusetMems(),
+		},
+		Memory: &nri.LinuxMemory{
+			Limit: nri.Int64(c.GetMemoryLimit()),
+			Swap:  nri.Int64(c.GetMemorySwap()),
+		},
+	}
+}
+
+func requireEqualResources(t *testing.T, expected, actual *nri.LinuxResources) {
+	t.Helper()
+	require.True(t, proto.Equal(expected, actual), "expected %v, got %v", expected, actual)
+}
+
+// TestContainerIdenticalUpdate checks that a container keeps every value that
+// a policy has set when the kubelet repeats its own values, and that it takes
+// the other values of the kubelet.
+func TestContainerIdenticalUpdate(t *testing.T) {
+	t.Run("the policy has set all values", func(t *testing.T) {
+		_, ctr := makeRunningCtr(t)
+		setPolicyValues(ctr)
+		ctr.ClearPendingUpdate()
+
+		require.False(t, ctr.SetResourceUpdates(guaranteedResources(1000)))
+		requireEqualResources(t, policyValues, resourcesOf(ctr))
+		ctr.RepeatPolicyResources()
+		requireEqualResources(t, policyValues, ctr.PeekPendingUpdate().GetLinux().GetResources())
+	})
+
+	t.Run("the policy has set one value", func(t *testing.T) {
+		_, ctr := makeAnnotatedCtr(t, requirementsWithStorage, 1000)
+		ctr.SetCPUShares(512)
+		ctr.ClearPendingUpdate()
+
+		// The kubelet gives a guaranteed container no quota if it has
+		// CPUs of its own. This does not change the requirements.
+		res := guaranteedResources(1000)
+		res.Cpu.Quota = nri.Int64(-1)
+		require.False(t, ctr.SetResourceUpdates(res))
+		require.Equal(t, int64(512), ctr.GetCPUShares())
+		require.Equal(t, int64(-1), ctr.GetCPUQuota())
+		ctr.RepeatPolicyResources()
+		requireEqualResources(t, &nri.LinuxResources{
+			Cpu:    &nri.LinuxCPU{Shares: nri.UInt64(512)},
+			Memory: &nri.LinuxMemory{},
+		}, ctr.PeekPendingUpdate().GetLinux().GetResources())
+	})
+
+	t.Run("the policy has set nothing", func(t *testing.T) {
+		_, ctr := makeRunningCtr(t)
+		require.False(t, ctr.SetResourceUpdates(guaranteedResources(1000)))
+		ctr.RepeatPolicyResources()
+		require.Nil(t, ctr.PeekPendingUpdate())
+	})
+
+	t.Run("the CPU manager of the kubelet gives a cpuset", func(t *testing.T) {
+		_, ctr := makeRunningCtr(t)
+		cpuset := func() *nri.LinuxResources {
+			return &nri.LinuxResources{Cpu: &nri.LinuxCPU{Cpus: "0-7"}}
+		}
+		require.False(t, ctr.SetResourceUpdates(cpuset()))
+		require.Equal(t, "0-7", ctr.GetCpusetCpus())
+
+		setPolicyValues(ctr)
+		require.False(t, ctr.SetResourceUpdates(cpuset()))
+		requireEqualResources(t, policyValues, resourcesOf(ctr))
+	})
+}
+
+// TestContainerRealUpdate checks that a resize gives the container all values
+// of the kubelet, except for the cpuset, which only the policy sets.
+func TestContainerRealUpdate(t *testing.T) {
+	_, ctr := makeRunningCtr(t)
+	setPolicyValues(ctr) // the runtime does not have these yet
+
+	res := guaranteedResources(2000)
+	res.Memory.Swap = nri.Int64(100 << 20)
+	require.True(t, ctr.SetResourceUpdates(res))
+	expected := guaranteedResources(2000)
+	expected.Memory.Swap = nri.Int64(100 << 20)
+	expected.Cpu.Cpus, expected.Cpu.Mems = policyValues.Cpu.Cpus, policyValues.Cpu.Mems
+	requireEqualResources(t, expected, resourcesOf(ctr))
+	ctr.RepeatPolicyResources()
+	requireEqualResources(t, &nri.LinuxResources{
+		Cpu:    &nri.LinuxCPU{Cpus: policyValues.Cpu.Cpus, Mems: policyValues.Cpu.Mems},
+		Memory: &nri.LinuxMemory{},
+	}, ctr.PeekPendingUpdate().GetLinux().GetResources())
 }

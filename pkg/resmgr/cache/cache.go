@@ -274,12 +274,18 @@ type Container interface {
 	// GetPodResources gets container-specific resources acquired from podresourceapi.
 	GetPodResources() *podresapi.ContainerResources
 
-	// SetResourceUpdates sets updated resources for a container. Returns true if the
-	// resources were really updated.
+	// SetResourceUpdates takes the values that the kubelet gives the container in
+	// an update. It returns true if they change the resource requirements. The
+	// policy must then set its own values again, except for the cpuset. If the
+	// requirements stay the same, the container keeps the values of the policy.
 	SetResourceUpdates(*nri.LinuxResources) bool
 	// GetResourceUpdates() returns any updated resource requirements for this container.
 	// The updates are calculated from the cgroups parameters in the resource update.
 	GetResourceUpdates() (v1.ResourceRequirements, bool)
+	// RepeatPolicyResources makes exactly the CPU and memory values that the
+	// policy has set pending for the runtime. The runtime gives a container the
+	// values of the kubelet unless the reply to the update has other ones.
+	RepeatPolicyResources()
 	// SaveResources saves the resources of the container, its pending
 	// resource update and the changes which are pending for the runtime. It
 	// returns a function which gives them back to the container.
@@ -406,6 +412,12 @@ type container struct {
 	PodResources    *podresapi.ContainerResources
 	ResourceUpdates *v1.ResourceRequirements
 	request         any
+
+	// The CPU and memory values that the kubelet gave the container, and those
+	// that the policy set. The resources in Ctr have the value of the policy if
+	// there is one, and else the value of the kubelet.
+	KubeletResources *nri.LinuxResources
+	PolicyResources  *nri.LinuxResources
 
 	Resources       *nri.LinuxResources
 	LinuxScheduler  *nri.LinuxScheduler

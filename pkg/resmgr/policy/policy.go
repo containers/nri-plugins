@@ -137,7 +137,10 @@ type Backend interface {
 	AllocateResources(cache.Container) error
 	// ReleaseResources release resources of a container.
 	ReleaseResources(cache.Container) error
-	// UpdateResources updates resource allocations of a container.
+	// UpdateResources updates resource allocations of a container. The container
+	// has the new CPU and memory values of the kubelet already, except for the
+	// cpuset. A policy that wants other values must set them, even if it has set
+	// them before.
 	UpdateResources(cache.Container) error
 	// ContainerStarted tells the policy that a container has started.
 	ContainerStarted(cache.Container) error
