@@ -303,8 +303,8 @@ var GrantTable = fsm.Table[GrantState]{
 		},
 		{
 			From: fsm.List(GrantRealised), To: GrantReleasing, Triggers: releasers,
-			When: "an Unprepare; the rollback of a sibling grant of the same claim; the recovery of a PREPARING " +
-				"preparation (unfinished claim)",
+			When: "an Unprepare; the rollback of a sibling grant of the same claim; a Prepare again that finds that " +
+				"the slice of a local memdev does not verify; the recovery of a PREPARING preparation (unfinished claim)",
 			Guard:   "companion: lends revoked and binds unbound first",
 			Effects: "commit (d)",
 		},
